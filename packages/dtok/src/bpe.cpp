@@ -549,16 +549,3 @@ bpe_from_merges(const std::vector<std::pair<Token, Token>>& merges) {
 
   return self;
 }
-
-/// A merge is never repeated: once a pair is merged every occurrence is
-/// rewritten, and merges only ever replace two adjacent tokens with a fresh
-/// token >= 256, so two tokens that were apart can never become adjacent. The
-/// table therefore holds one entry per merge with indices covering
-/// [0, size), and the list is recoverable without storing a second copy.
-std::vector<std::pair<Token, Token>> bpe_get_merges(const BPETokenizer& self) {
-  std::vector<std::pair<Token, Token>> merges(self.merge_table.size());
-  for (const auto& [pair, idx] : self.merge_table) {
-    merges[idx] = {get_left(pair), get_right(pair)};
-  }
-  return merges;
-}

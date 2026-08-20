@@ -104,7 +104,7 @@ def corpus_chunk_count() -> dict[str, int]:
 
 
 @pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
-def test_bpe_get_merges_cpp(n_merges: int):
+def test_bpe_train_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
 
     expected = bpe_naive.train_from_chunks(chunk_count, n_merges)
@@ -179,12 +179,11 @@ def test_bpe_get_merges_py(n_merges: int):
 @pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
 def test_bpe_encode_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
-    naive = BPETokenizerNaive.from_merges(
-        bpe_naive.train_from_chunks(chunk_count, n_merges)
-    )
+    merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
+    naive_tok = BPETokenizerNaive.from_merges(merges)
 
-    expected = naive.encode(TEST_CORPUS)
-    actual = lib.BPETokenizer.from_merges(naive.get_merges()).encode(TEST_CORPUS, 4)
+    expected = naive_tok.encode(TEST_CORPUS)
+    actual = lib.BPETokenizer.from_merges(merges).encode(TEST_CORPUS, 4)
 
     assert len(actual) == len(expected)
     for exp, act in zip(expected, actual):
@@ -194,14 +193,13 @@ def test_bpe_encode_cpp(n_merges: int):
 @pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
 def test_bpe_decode_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
-    naive = BPETokenizerNaive.from_merges(
-        bpe_naive.train_from_chunks(chunk_count, n_merges)
-    )
+    merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
+    naive_tok = BPETokenizerNaive.from_merges(merges)
 
-    tokenizer = lib.BPETokenizer.from_merges(naive.get_merges())
-    tokens = naive.encode(TEST_CORPUS)
+    tokenizer = lib.BPETokenizer.from_merges(merges)
+    tokens = naive_tok.encode(TEST_CORPUS)
 
-    assert tokenizer.decode(tokens, 4) == naive.decode(tokens)
+    assert tokenizer.decode(tokens, 4) == naive_tok.decode(tokens)
 
 
 @pytest.mark.parametrize("n_threads", [1, 4])
@@ -220,11 +218,12 @@ def test_bpe_decode_replacement():
     """A character can straddle two tokens, so a truncated sequence decodes to
     invalid utf-8. Every prefix has to match what python replaces it with."""
     chunk_count = corpus_chunk_count()
-    naive = BPETokenizerNaive.from_merges(bpe_naive.train_from_chunks(chunk_count, 200))
+    merges = bpe_naive.train_from_chunks(chunk_count, 200)
 
-    tokenizer = lib.BPETokenizer.from_merges(naive.get_merges())
+    naive_tok = BPETokenizerNaive.from_merges(merges)
+    tokenizer = lib.BPETokenizer.from_merges(merges)
 
     tokens = tokenizer.encode(["h\u00e9llo \u2013 w\u00f6rld \U0001f600"])[0]
     prefixes = [tokens[:i] for i in range(1, len(tokens) + 1)]
 
-    assert tokenizer.decode(prefixes) == naive.decode(prefixes)
+    assert tokenizer.decode(prefixes) == naive_tok.decode(prefixes)

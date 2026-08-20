@@ -29,8 +29,6 @@ struct BPETokenizer {
 BPETokenizer
 bpe_from_merges(const std::vector<std::pair<Token, Token>>& merges);
 
-std::vector<std::pair<Token, Token>> bpe_get_merges(const BPETokenizer& self);
-
 std::vector<std::vector<Token>> bpe_encode(
   const BPETokenizer& self,
   const std::vector<std::string>& texts,

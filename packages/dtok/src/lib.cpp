@@ -31,12 +31,6 @@ NB_MODULE(lib, m) {
     )
 
     .def(
-      "get_merges",
-      &bpe_get_merges,
-      "The merges in order; merge i produces token 256 + i."
-    )
-
-    .def(
       "encode",
       &bpe_encode,
       "texts"_a,

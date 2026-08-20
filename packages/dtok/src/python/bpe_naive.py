@@ -100,9 +100,6 @@ class BPETokenizerNaive:
     ) -> BPETokenizerNaive:
         return BPETokenizerNaive(merges, specials, split_regex)
 
-    def get_merges(self) -> list[Pair]:
-        return list(self.merges)
-
     def encode(self, texts: list[str]) -> list[list[int]]:
         encoded: list[list[int]] = []
         for text in texts:
