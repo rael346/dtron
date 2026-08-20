@@ -39,26 +39,16 @@ typedef struct pairInfo {
 struct PairItem {
   // count from PairInfo
   int64_t count;
-  Token l;
-  Token r;
+  Pair pair;
   // unique id to check for stale item
   uint64_t id;
 };
 
-/// Mirrors the python heap ordering, which pushes (count, -l, -r, id) into a
-/// max heap: highest count wins, ties go to the smallest left token, then the
-/// smallest right token.
+// max heap, tie breaker by pair alphabetically
 struct ComparePairItem {
   bool operator()(const PairItem& a, const PairItem& b) const {
-    if (a.count != b.count) {
-      return a.count < b.count;
-    }
-    if (a.l != b.l) {
-      return a.l > b.l;
-    }
-    if (a.r != b.r) {
-      return a.r > b.r;
-    }
+    if (a.count != b.count) return a.count < b.count;
+    if (a.pair != b.pair) return a.pair > b.pair;
     return a.id < b.id;
   }
 };
@@ -66,11 +56,18 @@ struct ComparePairItem {
 using MaxHeap =
   std::priority_queue<PairItem, std::vector<PairItem>, ComparePairItem>;
 
+// Pair max heap
 typedef struct pairHeap {
   MaxHeap heap;
+  // pair -> unique id
+  // stores the current active pair in the heap
+  // the id is to mark an item as stale when a pair
+  // with new count is added
   std::unordered_map<Pair, uint64_t> pair_to_id;
+  // pair that are stale in the heap
   std::unordered_set<uint64_t> stale_items;
-  uint64_t counter = 0;
+  // unique id counter
+  uint64_t id_counter = 0;
 } PairHeap;
 
 void heapInit(PairHeap& self, const std::unordered_map<Pair, PairInfo>& pairs) {
@@ -79,16 +76,17 @@ void heapInit(PairHeap& self, const std::unordered_map<Pair, PairInfo>& pairs) {
   self.pair_to_id.reserve(pairs.size());
 
   for (const auto& [pair, info] : pairs) {
-    self.pair_to_id.emplace(pair, self.counter);
-    items.emplace_back(
-      info.count, get_left(pair), get_right(pair), self.counter
-    );
-    self.counter += 1;
+    self.pair_to_id.emplace(pair, self.id_counter);
+    items.emplace_back(info.count, pair, self.id_counter);
+    self.id_counter += 1;
   }
 
   self.heap = MaxHeap(ComparePairItem(), std::move(items));
 }
 
+// when a pair already in the heap is pushed to the heap
+// instead of removing the pair from the heap, mark the current
+// pair in the heap as stale and add the new pair
 void heapPush(PairHeap& self, Pair new_pair, int64_t count) {
   if (const auto it = self.pair_to_id.find(new_pair);
       it != self.pair_to_id.end()) {
@@ -98,13 +96,14 @@ void heapPush(PairHeap& self, Pair new_pair, int64_t count) {
 
   if (count == 0) return;
 
-  self.heap.emplace(
-    count, get_left(new_pair), get_right(new_pair), self.counter
-  );
-  self.pair_to_id.emplace(new_pair, self.counter);
-  self.counter += 1;
+  self.heap.emplace(count, new_pair, self.id_counter);
+  self.pair_to_id.emplace(new_pair, self.id_counter);
+  self.id_counter += 1;
 }
 
+// NOTE: std::optional works here too but since
+// static analysis doesn't allow short circuit with it
+// the code is a bit more bloated than needs to
 bool heapPop(PairHeap& self, Pair& out) {
   while (!self.heap.empty()) {
     const PairItem item = self.heap.top();
@@ -116,7 +115,7 @@ bool heapPop(PairHeap& self, Pair& out) {
       continue;
     }
 
-    out = make_pair(item.l, item.r);
+    out = item.pair;
     self.pair_to_id.erase(out);
     return true;
   }
@@ -127,8 +126,7 @@ bool heapPop(PairHeap& self, Pair& out) {
 using Deltas = std::vector<std::pair<Pair, int64_t>>;
 
 void bump(Deltas& deltas, Pair pair, int64_t amount) {
-  // a merge site touches at most five distinct pairs, so a linear scan over a
-  // flat vector beats hashing here
+  // linear scan is a bit better than hash here since Deltas is usually small
   for (auto& entry : deltas) {
     if (entry.first == pair) {
       entry.second += amount;
@@ -150,6 +148,7 @@ merge_inplace(std::vector<Token>& chunk, Pair max_pair, Token new_token) {
   size_t read_idx = 0;
   size_t write_idx = 0;
   while (read_idx < size) {
+    // when at chunk end or current pair is not replaced
     if (!(read_idx + 1 < size && chunk[read_idx] == max_l
           && chunk[read_idx + 1] == max_r)) {
       chunk[write_idx] = chunk[read_idx];
@@ -158,9 +157,6 @@ merge_inplace(std::vector<Token>& chunk, Pair max_pair, Token new_token) {
       continue;
     }
 
-    // adding max_pair here is technically not necessary
-    // but mostly for correctness
-    bump(deltas, max_pair, -1);
     chunk[write_idx] = new_token;
     read_idx += 2;
     write_idx += 1;
@@ -186,12 +182,6 @@ merge_inplace(std::vector<Token>& chunk, Pair max_pair, Token new_token) {
   }
 
   chunk.resize(write_idx);
-
-  // the only time when a count is 0 is when a non-existing pair is created and
-  // then deleted immediately after, which is when two max_pair are next to each
-  // other. in this case there is no reason to keep those pairs
-  std::erase_if(deltas, [](const auto& entry) { return entry.second == 0; });
-
   return deltas;
 }
 
@@ -239,6 +229,9 @@ static std::vector<std::pair<Token, Token>> train_merges(
   std::vector<std::pair<Token, Token>> merges;
   merges.reserve(n_merges);
 
+  // this set is mostly to accumulate deltas
+  // to add to the heap instead of adding every
+  // delta (which avoid bloating the heap)
   std::unordered_set<Pair> changed_pairs;
   for (size_t i = 0; i < n_merges; ++i) {
     Pair max_pair = 0;
@@ -259,11 +252,13 @@ static std::vector<std::pair<Token, Token>> train_merges(
       Deltas deltas =
         merge_inplace(chunk, max_pair, static_cast<Token>(256 + i));
 
-      std::erase_if(deltas, [max_pair](const auto& entry) {
-        return entry.first == max_pair;
-      });
-
       for (const auto& [delta, count] : deltas) {
+        // the only time when a count is 0 is when a non-existing pair is
+        // created and then deleted immediately after, which is when two
+        // max_pair are next to each other. in this case there is no reason to
+        // keep those pairs
+        if (count == 0) continue;
+
         changed_pairs.insert(delta);
 
         auto& info = pairs[delta];
@@ -358,7 +353,7 @@ std::vector<Token> encode_chunk(
     uint32_t best_rank = UINT32_MAX;
     Pair best_pair = 0;
     for (size_t i = 0; i + 1 < tokens.size(); i++) {
-      const Pair pair = make_pair(tokens[i], tokens[i + 1]);
+      const auto pair = make_pair(tokens[i], tokens[i + 1]);
       if (const auto it = ranks.find(pair);
           it != ranks.end() && it->second < best_rank) {
         best_rank = it->second;
