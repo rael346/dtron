@@ -1,0 +1,576 @@
+#include <ctre-unicode.hpp>
+
+#include "bpe.h"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <queue>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+inline Pair make_pair(Token l, Token r) {
+  return (static_cast<Pair>(l) << 32) | static_cast<Pair>(r);
+}
+
+inline Token get_left(Pair pair) { return static_cast<Token>(pair >> 32); }
+
+inline Token get_right(Pair pair) {
+  return static_cast<Token>(pair & 0xFFFFFFFFULL);
+}
+
+typedef struct chunk {
+  std::vector<Token> tokens;
+  uint64_t weight;
+} Chunk;
+
+typedef struct pairInfo {
+  std::unordered_set<uint32_t> loc;
+  // signed, avoid overflow error since we are subtracting the delta
+  int64_t count = 0;
+} PairInfo;
+
+/// item in the priority queue for getting the max count pair
+struct PairItem {
+  // count from PairInfo
+  int64_t count;
+  Token l;
+  Token r;
+  // unique id to check for stale item
+  uint64_t id;
+};
+
+/// Mirrors the python heap ordering, which pushes (count, -l, -r, id) into a
+/// max heap: highest count wins, ties go to the smallest left token, then the
+/// smallest right token.
+struct ComparePairItem {
+  bool operator()(const PairItem& a, const PairItem& b) const {
+    if (a.count != b.count) {
+      return a.count < b.count;
+    }
+    if (a.l != b.l) {
+      return a.l > b.l;
+    }
+    if (a.r != b.r) {
+      return a.r > b.r;
+    }
+    return a.id < b.id;
+  }
+};
+
+using MaxHeap =
+  std::priority_queue<PairItem, std::vector<PairItem>, ComparePairItem>;
+
+typedef struct pairHeap {
+  MaxHeap heap;
+  std::unordered_map<Pair, uint64_t> pair_to_id;
+  std::unordered_set<uint64_t> stale_items;
+  uint64_t counter = 0;
+} PairHeap;
+
+void heapInit(PairHeap& self, const std::unordered_map<Pair, PairInfo>& pairs) {
+  std::vector<PairItem> items;
+  items.reserve(pairs.size());
+  self.pair_to_id.reserve(pairs.size());
+
+  for (const auto& [pair, info] : pairs) {
+    self.pair_to_id.emplace(pair, self.counter);
+    items.emplace_back(
+      info.count, get_left(pair), get_right(pair), self.counter
+    );
+    self.counter += 1;
+  }
+
+  self.heap = MaxHeap(ComparePairItem(), std::move(items));
+}
+
+void heapPush(PairHeap& self, Pair new_pair, int64_t count) {
+  if (const auto it = self.pair_to_id.find(new_pair);
+      it != self.pair_to_id.end()) {
+    self.stale_items.insert(it->second);
+    self.pair_to_id.erase(it);
+  }
+
+  if (count == 0) return;
+
+  self.heap.emplace(
+    count, get_left(new_pair), get_right(new_pair), self.counter
+  );
+  self.pair_to_id.emplace(new_pair, self.counter);
+  self.counter += 1;
+}
+
+bool heapPop(PairHeap& self, Pair& out) {
+  while (!self.heap.empty()) {
+    const PairItem item = self.heap.top();
+    self.heap.pop();
+
+    if (const auto stale = self.stale_items.find(item.id);
+        stale != self.stale_items.end()) {
+      self.stale_items.erase(stale);
+      continue;
+    }
+
+    out = make_pair(item.l, item.r);
+    self.pair_to_id.erase(out);
+    return true;
+  }
+
+  return false;
+}
+
+using Deltas = std::vector<std::pair<Pair, int64_t>>;
+
+void bump(Deltas& deltas, Pair pair, int64_t amount) {
+  // a merge site touches at most five distinct pairs, so a linear scan over a
+  // flat vector beats hashing here
+  for (auto& entry : deltas) {
+    if (entry.first == pair) {
+      entry.second += amount;
+      return;
+    }
+  }
+  deltas.emplace_back(pair, amount);
+}
+
+/// Replaces every occurrence of max_pair in chunk with new_token and reports
+/// how each neighbouring pair's count changed.
+Deltas
+merge_inplace(std::vector<Token>& chunk, Pair max_pair, Token new_token) {
+  const Token max_l = get_left(max_pair);
+  const Token max_r = get_right(max_pair);
+  const size_t size = chunk.size();
+
+  Deltas deltas;
+  size_t read_idx = 0;
+  size_t write_idx = 0;
+  while (read_idx < size) {
+    if (!(read_idx + 1 < size && chunk[read_idx] == max_l
+          && chunk[read_idx + 1] == max_r)) {
+      chunk[write_idx] = chunk[read_idx];
+      read_idx += 1;
+      write_idx += 1;
+      continue;
+    }
+
+    // adding max_pair here is technically not necessary
+    // but mostly for correctness
+    bump(deltas, max_pair, -1);
+    chunk[write_idx] = new_token;
+    read_idx += 2;
+    write_idx += 1;
+
+    // Consider abcd -> aXd (bc -> X)
+    // aXd
+    //   _ write_idx
+    if (write_idx >= 2) {
+      // ab
+      bump(deltas, make_pair(chunk[write_idx - 2], max_l), -1);
+      // aX
+      bump(deltas, make_pair(chunk[write_idx - 2], new_token), 1);
+    }
+
+    // aXd
+    //   _ read_idx
+    if (read_idx < size) {
+      // cd
+      bump(deltas, make_pair(max_r, chunk[read_idx]), -1);
+      // Xd
+      bump(deltas, make_pair(new_token, chunk[read_idx]), 1);
+    }
+  }
+
+  chunk.resize(write_idx);
+
+  // the only time when a count is 0 is when a non-existing pair is created and
+  // then deleted immediately after, which is when two max_pair are next to each
+  // other. in this case there is no reason to keep those pairs
+  std::erase_if(deltas, [](const auto& entry) { return entry.second == 0; });
+
+  return deltas;
+}
+
+bool chunk_contains(const std::vector<Token>& chunk, Pair pair) {
+  const Token l = get_left(pair);
+  const Token r = get_right(pair);
+  for (size_t i = 0; i < chunk.size() - 1; i++) {
+    if (chunk[i] == l && chunk[i + 1] == r) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static std::vector<std::pair<Token, Token>> train_merges(
+  const std::unordered_map<std::string, uint64_t>& chunk_count,
+  size_t n_merges
+) {
+  // turn the string into bytes
+  std::vector<Chunk> chunks;
+  chunks.reserve(chunk_count.size());
+  for (const auto& [text, weight] : chunk_count) {
+    std::vector<Token> bytes;
+    bytes.reserve(text.size());
+    for (const unsigned char c : text) {
+      bytes.push_back(static_cast<Token>(c));
+    }
+    chunks.emplace_back(std::move(bytes), weight);
+  }
+
+  // get each pair count and which Chunk they are in
+  std::unordered_map<Pair, PairInfo> pairs;
+  pairs.reserve(chunk_count.size());
+  for (size_t i = 0; i < chunks.size(); i++) {
+    const auto& bytes = chunks[i].tokens;
+    for (size_t j = 0; j + 1 < bytes.size(); ++j) {
+      const Pair pair = make_pair(bytes[j], bytes[j + 1]);
+      pairs[pair].count += chunks[i].weight;
+      pairs[pair].loc.insert(i);
+    }
+  }
+
+  PairHeap pair_heap;
+  heapInit(pair_heap, pairs);
+  std::vector<std::pair<Token, Token>> merges;
+  merges.reserve(n_merges);
+
+  std::unordered_set<Pair> changed_pairs;
+  for (size_t i = 0; i < n_merges; ++i) {
+    Pair max_pair = 0;
+    if (!heapPop(pair_heap, max_pair)) break;
+
+    merges.emplace_back(get_left(max_pair), get_right(max_pair));
+
+    std::unordered_set<uint32_t> locations;
+    if (const auto pair = pairs.find(max_pair); pair != pairs.end()) {
+      locations = std::move(pair->second.loc);
+      pairs.erase(pair);
+    }
+
+    changed_pairs.clear();
+    for (const uint32_t chunk_idx : locations) {
+      std::vector<Token>& chunk = chunks[chunk_idx].tokens;
+      const int64_t chunk_weight = chunks[chunk_idx].weight;
+      Deltas deltas =
+        merge_inplace(chunk, max_pair, static_cast<Token>(256 + i));
+
+      std::erase_if(deltas, [max_pair](const auto& entry) {
+        return entry.first == max_pair;
+      });
+
+      for (const auto& [delta, count] : deltas) {
+        changed_pairs.insert(delta);
+
+        auto& info = pairs[delta];
+        info.count += count * chunk_weight;
+
+        if (count > 0) {
+          info.loc.insert(chunk_idx);
+          continue;
+        }
+
+        if (info.count == 0) {
+          pairs.erase(delta);
+          continue;
+        }
+
+        if (!chunk_contains(chunk, delta)) {
+          info.loc.erase(chunk_idx);
+        }
+      }
+    }
+
+    for (const Pair pair : changed_pairs) {
+      const auto it = pairs.find(pair);
+      heapPush(pair_heap, pair, it == pairs.end() ? 0 : it->second.count);
+    }
+  }
+
+  return merges;
+}
+
+/// The GPT-4 split pattern. Two deviations from the python source in
+/// test_bpe.py, both required and both behaviour preserving: the VERBOSE
+/// comments and whitespace are stripped, and `'(?i:[sdmt]|ll|ve|re)` is
+/// expanded by hand because CTRE's grammar has no rule for scoped `(?i:...)`
+/// mode groups, only bare `(?i)` switches.
+static constexpr ctll::fixed_string SPLIT_PATTERN{
+  R"('(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}|[ ]?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)"
+};
+
+static constexpr std::array<std::string_view, 5> SPECIALS{
+  "<|endoftext|>",
+  "<|fim_prefix|>",
+  "<|fim_middle|>",
+  "<|fim_suffix|>",
+  "<|endofprompt|>",
+};
+
+consteval size_t special_pattern_size() {
+  // the '|' separators
+  size_t size = SPECIALS.size() - 1;
+  for (const auto special : SPECIALS) {
+    size += special.size() + 2;
+  }
+  return size;
+}
+
+consteval auto make_special_pattern() {
+  std::array<char, special_pattern_size()> buf{};
+
+  size_t i = 0;
+  for (const auto special : SPECIALS) {
+    if (i > 0) buf[i++] = '|';
+    for (const char c : special) {
+      if (c == '|') buf[i++] = '\\';
+      buf[i++] = c;
+    }
+  }
+  return ctll::fixed_string{buf};
+}
+
+static constexpr auto SPECIAL_PATTERN = make_special_pattern();
+
+/// Applies the merges to a single chunk by repeatedly taking the
+/// lowest-ranked adjacent pair.
+///
+/// Equivalent to the python encode, which instead walks every merge in index
+/// order: merge i produces token 256+i, and a merge j can only combine tokens
+/// that already existed when it ran, all below 256+j. So a pair containing
+/// 256+i can only come from some j > i, meaning a merge never creates a pair
+/// ranked lower than itself and both orders visit ranks increasing.
+std::vector<Token> encode_chunk(
+  std::string_view chunk,
+  const std::unordered_map<Pair, uint32_t>& ranks
+) {
+  std::vector<Token> tokens;
+  tokens.reserve(chunk.size());
+  for (const unsigned char c : chunk) {
+    tokens.push_back(static_cast<Token>(c));
+  }
+
+  while (tokens.size() >= 2) {
+    uint32_t best_rank = UINT32_MAX;
+    Pair best_pair = 0;
+    for (size_t i = 0; i + 1 < tokens.size(); i++) {
+      const Pair pair = make_pair(tokens[i], tokens[i + 1]);
+      if (const auto it = ranks.find(pair);
+          it != ranks.end() && it->second < best_rank) {
+        best_rank = it->second;
+        best_pair = pair;
+      }
+    }
+
+    if (best_rank == UINT32_MAX) break;
+
+    // merge every occurrence left to right, as merge_inplace does
+    const Token left = get_left(best_pair);
+    const Token right = get_right(best_pair);
+    const Token new_token = static_cast<Token>(256 + best_rank);
+
+    size_t write_idx = 0;
+    for (size_t read_idx = 0; read_idx < tokens.size();) {
+      if (read_idx + 1 < tokens.size() && tokens[read_idx] == left
+          && tokens[read_idx + 1] == right) {
+        tokens[write_idx] = new_token;
+        read_idx += 2;
+      } else {
+        tokens[write_idx] = tokens[read_idx];
+        read_idx += 1;
+      }
+      write_idx += 1;
+    }
+    tokens.resize(write_idx);
+  }
+
+  return tokens;
+}
+
+std::vector<Token> encode_one(
+  std::string_view text,
+  const std::unordered_map<Pair, uint32_t>& ranks,
+  size_t n_merges,
+  std::unordered_map<std::string_view, std::vector<Token>>& cache
+) {
+  const auto* base = reinterpret_cast<const char8_t*>(text.data());
+
+  std::vector<Token> out;
+  out.reserve(text.size() / 3 + 8);
+
+  size_t pos = 0;
+  while (true) {
+    const std::u8string_view rest(base + pos, text.size() - pos);
+    const auto special = ctre::search<SPECIAL_PATTERN>(rest);
+    const size_t segment_end =
+      special ? static_cast<size_t>(special.begin() - base) : text.size();
+
+    const std::u8string_view segment(base + pos, segment_end - pos);
+    for (const auto match : ctre::search_all<SPLIT_PATTERN>(segment)) {
+      // utf8_iterator converts back to the byte pointer it is built on, so the
+      // match maps straight onto a view of the original utf-8 bytes
+      const size_t offset = static_cast<size_t>(match.begin() - base);
+      const size_t size = static_cast<size_t>(match.end() - match.begin());
+      const std::string_view chunk = text.substr(offset, size);
+
+      auto it = cache.find(chunk);
+      if (it == cache.end()) {
+        it = cache.emplace(chunk, encode_chunk(chunk, ranks)).first;
+      }
+      out.insert(out.end(), it->second.begin(), it->second.end());
+    }
+
+    if (!special) break;
+
+    const size_t offset = static_cast<size_t>(special.begin() - base);
+    const size_t size = static_cast<size_t>(special.end() - special.begin());
+    const std::string_view matched = text.substr(offset, size);
+    for (size_t i = 0; i < SPECIALS.size(); i++) {
+      if (SPECIALS[i] == matched) {
+        out.push_back(static_cast<Token>(256 + n_merges + i));
+        break;
+      }
+    }
+
+    pos = static_cast<size_t>(special.end() - base);
+  }
+
+  return out;
+}
+
+std::vector<std::vector<Token>> bpe_encode(
+  const BPETokenizer& self,
+  const std::vector<std::string>& texts,
+  int n_threads
+) {
+  if (n_threads < 1)
+    throw std::invalid_argument("n_threads must be at least 1");
+
+  if (texts.empty()) throw std::invalid_argument("text must be at least 1");
+
+  if (self.merge_table.empty())
+    throw std::invalid_argument("the tokenizer has no merges");
+
+  std::vector<std::vector<Token>> out(texts.size());
+
+  std::atomic<size_t> next{0};
+  const auto run = [&] {
+    std::unordered_map<std::string_view, std::vector<Token>> cache;
+    for (size_t i = next.fetch_add(1); i < texts.size();
+         i = next.fetch_add(1)) {
+      out[i] =
+        encode_one(texts[i], self.merge_table, self.merge_table.size(), cache);
+    }
+  };
+
+  if (n_threads == 1) {
+    run();
+    return out;
+  }
+
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(n_threads - 1);
+    for (int i = 1; i < n_threads; i++) {
+      pool.emplace_back(run);
+    }
+    run();
+  }
+
+  return out;
+}
+
+std::vector<std::string> bpe_decode(
+  const BPETokenizer& self,
+  const std::vector<std::vector<Token>>& tokens,
+  int n_threads
+) {
+  if (n_threads < 1)
+    throw std::invalid_argument("n_threads must be at least 1");
+
+  if (tokens.empty()) throw std::invalid_argument("tokens must be at least 1");
+
+  std::vector<std::string> out(tokens.size());
+
+  std::atomic<size_t> next{0};
+  const auto run = [&] {
+    for (size_t i = next.fetch_add(1); i < tokens.size();
+         i = next.fetch_add(1)) {
+      // the specials sit at the tail of the vocab, so they need no special
+      // case here; this is one flat lookup per token
+      std::string& raw = out[i];
+      raw.reserve(tokens[i].size() * 4);
+      for (const Token token : tokens[i]) {
+        raw += self.vocab[token];
+      }
+    }
+  };
+
+  if (n_threads == 1) {
+    run();
+    return out;
+  }
+
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(n_threads - 1);
+    for (int i = 1; i < n_threads; i++) {
+      pool.emplace_back(run);
+    }
+    run();
+  }
+
+  return out;
+}
+
+BPETokenizer
+bpe_from_merges(const std::vector<std::pair<Token, Token>>& merges) {
+  BPETokenizer self;
+
+  self.merge_table.reserve(merges.size() * 2);
+  for (uint32_t i = 0; i < merges.size(); i++) {
+    self.merge_table.emplace(make_pair(merges[i].first, merges[i].second), i);
+  }
+
+  // 256 single bytes, one entry per merge, then the specials
+  self.vocab.reserve(256 + merges.size() + SPECIALS.size());
+  for (uint32_t i = 0; i < 256; i++) {
+    self.vocab.emplace_back(1, static_cast<char>(i));
+  }
+
+  // merge i produces token 256 + i out of two tokens that already exist, so a
+  // single forward pass has both halves available
+  for (const auto& [l, r] : merges) {
+    self.vocab.emplace_back(self.vocab[l] + self.vocab[r]);
+  }
+
+  for (const auto special : SPECIALS) {
+    self.vocab.emplace_back(special);
+  }
+
+  return self;
+}
+
+BPETokenizer bpe_from_chunks(
+  const std::unordered_map<std::string, uint64_t>& chunk_count,
+  size_t n_merges
+) {
+  return bpe_from_merges(train_merges(chunk_count, n_merges));
+}
+
+/// A merge is never repeated: once a pair is merged every occurrence is
+/// rewritten, and merges only ever replace two adjacent tokens with a fresh
+/// token >= 256, so two tokens that were apart can never become adjacent. The
+/// table therefore holds one entry per merge with indices covering
+/// [0, size), and the list is recoverable without storing a second copy.
+std::vector<std::pair<Token, Token>> bpe_get_merges(const BPETokenizer& self) {
+  std::vector<std::pair<Token, Token>> merges(self.merge_table.size());
+  for (const auto& [pair, idx] : self.merge_table) {
+    merges[idx] = {get_left(pair), get_right(pair)};
+  }
+  return merges;
+}

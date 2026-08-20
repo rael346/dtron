@@ -1,0 +1,33 @@
+Language: Cpp
+DerivePointerAlignment: false
+PointerAlignment: Left
+# Main setting for JS/Prettier-like behavior
+AlignAfterOpenBracket: BlockIndent
+# Disables putting multiple parameters on the same line if they wrap
+# For function declaration
+BinPackParameters: false
+# PackParameters:
+#   BinPack: OnePerLine
+# for function call sites
+BinPackArguments: false
+# PackArguments:
+#   BinPack: OnePerLine
+
+PackConstructorInitializers: CurrentLine
+
+BinPackLongBracedList: false
+# Additional control for declarations
+AllowAllParametersOfDeclarationOnNextLine: false
+# Ensure consistent indentation
+ContinuationIndentWidth: 2
+IndentWidth: 2
+ColumnLimit: 80
+
+AllowShortIfStatementsOnASingleLine: Always
+AllowShortLoopsOnASingleLine: true
+
+SortIncludes:
+  Enabled: true
+
+BreakBeforeBinaryOperators: NonAssignment
+AlignOperands: AlignAfterOperator

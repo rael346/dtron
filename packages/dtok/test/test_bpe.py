@@ -1,0 +1,225 @@
+import dtok.bpe_naive as bpe_naive
+import dtok.lib as lib
+import pytest
+import regex
+from dtok._bpe import (
+    Chunk,
+    Pair,
+    PairInfo,
+    get_merges_inplace,
+)
+from dtok.bpe_naive import GPT4_SPLIT_PATTERN, BPETokenizerNaive
+
+TEST_CORPUS = [
+    r"""
+Shipment & Transport-Sea, Air, Rail, Road, Pipeline
+The mode of transportation is an important consideration when planning the shipment process. Besides the costs, the urgency of the shipment, the value of the goods being shipped as well as the size and weight of the goods need to be evaluated when determining the form of transportation.
+""",
+    r"""
+Seaborne trade accounts for about 90% of the global trade, and as per UNCTAD, 1687 million tons (2015 estimate) were carried in around 177.6 million containers (2015 estimate) covering 998 billion ton-miles (2016 estimate).
+Because of size or volume, there are several types of cargoes that cannot be or is economically unviable to move by other modes of transport than the sea.
+Ocean freight is a less expensive method of shipping goods, but the drawback is a longer transit time. Another benefit for ocean freight is while size and weight may be an issue for air; it is not for ocean freight.
+""",
+    r"""
+Ocean freight is used quite extensively for the movement of bulk commodities such as agri-products (wheat, maize, soya, etc.), coal, iron ore or for wet bulk products such as crude oil and petroleum. Also, larger, odd-shaped items including engines and propellers may move via this mode as well, depending on how sensitive the delivery time is.
+Ocean freight is also a preferred mode of transport for the movement of high volume and heavy cargo such as minerals, metals, ores, steel coils, etc. which would be impossible to move by air freight.
+""",
+    r"""
+Additionally, businesses are placing more of an emphasis on the environmental impact on shipping. An air freight service emits a higher amount of polluting gases with less space capacity compared to sea freight services which are considered a much greener transportation mode with a higher carrying capacity.
+Key benefits of ocean freight include
+""",
+    r"""
+- Suitable for wide range of products with long lead times
+- Large volumes. A single, ultra-large container ship can carry +/-20,000 twenty-foot equivalent units (TEU)
+- Most environmental friendly among all modes of transport
+- Liner shipping is the most efficient mode of transport for goods
+- Extensive coverage around the world
+- Multiple carrier options for the shippers
+""",
+    r"""
+Over the next 15 years, as the world GDP grows, there will be a demand for higher value goods. As per Boeing’s 2016 – 2017 world air cargo forecast, there will be a proportionate growth in the value per ton of total traded goods around the world.
+To meet the demand for growth, world air cargo traffic is forecasted to grow an average 4.2 percent per year.
+""",
+    r"""
+Air freight is a critical mode of transport. It serves markets and supply chains that demand speed. One of greatest examples goes back to 1997 when Apple began innovating on the nitty-gritty details of supply-chain management. Almost immediately upon Steve Jobs’ return. At the time, most computer manufacturers transported products by sea, a far cheaper option than air freight.
+""",
+    r"""
+Steve Jobs took advantage of the benefit of air freight and used an innovative strategy. He paid $50 million to buy up all the available holiday air freight space to ensure that the company’s new, translucent blue iMacs would be widely available during Christmas season giving them a massive competitive advantage over their rivals. – “It was an ‘Oh s—’ moment,” recalls former HP supply chain chief Mike Fawkes.”
+""",
+    r"""
+Other industries such as the automotive and retail industry also utilize air freight to achieve ‘just-in-time’ (JIT) inventory replenishment. JIT option allows stores, production lines to place order fulfillment based on demand as, and when required. It provides greater flexibility and reduces inventory and storage costs.
+""",
+    r"""
+Also, perishable goods such as foods, flowers, and some pharmaceuticals also take advantage of shorter transit time. Another positive for air freight is that there’s less handling of cargo overall, so the likelihood of damage or theft is less likely when utilizing air.
+But air freight also has its own disadvantages such as being one of the most expensive due to the requirement of speed and the fuel that is used.
+It also has its size and weight limitations. Regulatory bodies limit what can and cannot be transported by air, and as such, oddly shaped or very large items may be more suitable for other modes of transport.
+Key benefits of air freight include
+""",
+    r"""
+- Quick transit
+- Less handling of cargo
+- Less documentation
+- Reliable arrival and departures
+- Enhanced level of security for your cargo
+Another mode of transport which is also considered a ‘green’ option is rail. Trains burn less fuel per ton-mile than road vehicles and a train, which can have as many than 100 wagons, only needs one driver. There are, however, some additional costs which are incurred in a rail journey: at each end of the rail transit, a road delivery will be needed, and there will be a lift cost to transfer the container between the train and the road vehicle.
+""",
+    r"""
+On average, longer journeys tend to be less expensive by rail, and shorter journeys are less costly by road. Where the point of cost neutrality comes is governed by many factors which are route and commodity specific, but in general, the point of cost neutrality can be expected to lie in the range of 130 to 150 miles.
+In 2015, the first freight train carrying ISO freight containers from China arrived in the Port of Rotterdam in 18 days as against the normal 44 odd days by the sea.
+This movement of containerized cargo by rail from China to logistics hubs in Europe such as in the Netherlands, UK is seen as a significant step in the development of trade between the two continents. It has encouraged multinationals such as Hewlett-Packard and Ricoh to use the route from Europe to China for their cargoes.
+The Manager of European Transport at Ricoh notes that if one can set up an effective planning, rail is a relatively quick mode of transport taking only 20 days to China. In addition, the move by rail also has some advantages such as all containers being transported to the location in one go, while being environmentally friendly as a train releases far less CO2 than a plane.
+""",
+    r"""
+Key benefits of rail freight include
+- Reliable transit times and schedules
+- Railroads are the most efficient form of land transportation. One train can haul the equivalent of over 400 trucks
+- Fast and cost-effective deliveries over long distances. Typically over 500 miles
+- Traditionally, rail has a strong safety record.
+- Helps in alleviating road congestion, thus lowering emissions
+Road freight is one of the most common of all modes of transportation. It is widely used in continents such as Europe, Africa, and North America. The single customs document process provides a seamless movement of goods even across various states and countries.
+Road freight provides several advantages over other modes of transportation such as
+- Quick and scheduled delivery
+- Local, over border, long or short haul deliveries even in rural areas
+- Flexible service
+- Saving in Packing Cost compared to other modes
+- Track and trace of cargo and truck
+- Complete door-to-door service and it is one of the more economical means of transport.
+However, truck transport is limited somewhat as to what it can carry by the size of the vehicles used and by size and weight restrictions. Another limitation is that it is affected by weather, road conditions and traffic.
+""",
+    r"""
+Pipeline transport is the long-distance transportation of a liquid or gas through a system of pipes—a pipeline—typically to a market area for consumption. The latest data from 2014 gives a total of slightly less than 2,175,000 miles (3,500,000 km) of pipeline in 120 countries of the world. The United States had 65%, Russia had 8%, and Canada had 3%, thus 75% of all pipeline were in these three countries.
+Pipeline and Gas Journal’s worldwide survey figures indicate that 118,623 miles (190,905 km) of pipelines are planned and under construction. Of these, 88,976 miles (143,193 km) represent projects in the planning and design phase; 29,647 miles (47,712 km) reflect pipelines in various stages of construction. Liquids and gases are transported in pipelines and any chemically stable substance can be sent through a pipeline. Pipelines exist for the transport of crude and refined petroleum, fuels – such as oil, natural gas and biofuels – and other fluids including sewage, slurry, water, beer, hot water or steam for shorter distances. Pipelines are useful for transporting water for drinking or irrigation over long distances when it needs to move over hills, or where canals or channels are poor choices due to considerations of evaporation, pollution, or environmental impact.
+""",
+]
+
+
+def corpus_chunk_count() -> dict[str, int]:
+    split_pattern = regex.compile(GPT4_SPLIT_PATTERN)
+
+    chunk_count: dict[str, int] = {}
+    for chunk in split_pattern.findall(r"\n".join(TEST_CORPUS)):
+        chunk_count[chunk] = 1 + chunk_count.get(chunk, 0)
+
+    return chunk_count
+
+
+@pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
+def test_bpe_get_merges_cpp(n_merges: int):
+    chunk_count = corpus_chunk_count()
+
+    expected = BPETokenizerNaive.from_chunks(chunk_count, n_merges).get_merges()
+    actual = lib.BPETokenizer.from_chunks(chunk_count, n_merges).get_merges()
+
+    assert [tuple(pair) for pair in actual] == [tuple(pair) for pair in expected]
+
+
+@pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
+def test_bpe_get_merges_py(n_merges: int):
+    chunk_count = corpus_chunk_count()
+
+    expected_chunks = [
+        bpe_naive.Chunk(list(chunk_bytes.encode("utf-8")), weight)
+        for chunk_bytes, weight in chunk_count.items()
+    ]
+    expected_merges = bpe_naive.get_merges(expected_chunks, n_merges)
+    expected_pair_count: dict[Pair, int] = {}
+    for chunk in expected_chunks:
+        for exp_pair in zip(chunk.bytes, chunk.bytes[1:]):
+            expected_pair_count[exp_pair] = (
+                expected_pair_count.get(exp_pair, 0) + chunk.weight
+            )
+
+    actual_chunks: list[Chunk] = [
+        (list(chunk_bytes.encode("utf-8")), weight)
+        for chunk_bytes, weight in chunk_count.items()
+    ]
+
+    actual_pairs: dict[Pair, PairInfo] = {}
+    for i, (chunk_bytes, chunk_weight) in enumerate(actual_chunks):
+        for pair in zip(chunk_bytes, chunk_bytes[1:]):
+            if pair not in actual_pairs:
+                actual_pairs[pair] = PairInfo(set(), 0)
+
+            actual_pairs[pair].loc.add(i)
+            actual_pairs[pair].count += chunk_weight
+
+    actual_merges = get_merges_inplace(actual_chunks, actual_pairs, n_merges)
+
+    if all(
+        exp[0] == act[0] and exp[1] == act[1]
+        for exp, act in zip(expected_merges, actual_merges)
+    ):
+        return
+
+    # for fast_chunk, slow_chunk in zip(fast_chunk_list, slow_chunk_list):
+    #     fast_chunk_bytes, _ = fast_chunk
+    #     if len(fast_chunk_bytes) != len(slow_chunk.bytes) or any(
+    #         fast_byte != slow_byte
+    #         for fast_byte, slow_byte in zip(fast_chunk_bytes, slow_chunk.bytes)
+    #     ):
+    #         print("chunk mismatch")
+    #         print(fast_chunk_bytes)
+    #         print(slow_chunk.bytes)
+
+    for exp_pair, exp_count in expected_pair_count.items():
+        assert exp_pair in actual_pairs, (
+            f"{exp_pair} | Missing pair with count {exp_count}"
+        )
+
+        act_count = actual_pairs[exp_pair].count
+        assert exp_count == act_count, (
+            f"{exp_pair} | Expecting count {exp_count} but gotten {act_count}"
+        )
+
+    assert len(expected_pair_count) == len(actual_pairs), (
+        f"num pair mismatch, expecting {len(expected_pair_count)} but gotten {len(actual_pairs)}"
+    )
+
+
+@pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
+def test_bpe_encode_cpp(n_merges: int):
+    chunk_count = corpus_chunk_count()
+    naive = BPETokenizerNaive.from_chunks(chunk_count, n_merges)
+
+    expected = naive.encode(TEST_CORPUS)
+    actual = lib.BPETokenizer.from_merges(naive.get_merges()).encode(TEST_CORPUS, 4)
+
+    assert len(actual) == len(expected)
+    for exp, act in zip(expected, actual):
+        assert exp == act
+
+
+@pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
+def test_bpe_decode_cpp(n_merges: int):
+    chunk_count = corpus_chunk_count()
+    naive = BPETokenizerNaive.from_chunks(chunk_count, n_merges)
+
+    tokenizer = lib.BPETokenizer.from_merges(naive.get_merges())
+    tokens = naive.encode(TEST_CORPUS)
+
+    assert tokenizer.decode(tokens, 4) == naive.decode(tokens)
+
+
+@pytest.mark.parametrize("n_threads", [1, 4])
+def test_bpe_roundtrip(n_threads: int):
+    chunk_count = corpus_chunk_count()
+    tokenizer = lib.BPETokenizer.from_chunks(chunk_count, 500)
+
+    tokens = tokenizer.encode(TEST_CORPUS, n_threads)
+
+    # the corpus is valid utf-8 and the split is lossless, so this is exact
+    assert tokenizer.decode(tokens, n_threads) == TEST_CORPUS
+
+
+def test_bpe_decode_replacement():
+    """A character can straddle two tokens, so a truncated sequence decodes to
+    invalid utf-8. Every prefix has to match what python replaces it with."""
+    chunk_count = corpus_chunk_count()
+    naive = BPETokenizerNaive.from_chunks(chunk_count, 200)
+
+    tokenizer = lib.BPETokenizer.from_merges(naive.get_merges())
+
+    tokens = tokenizer.encode(["h\u00e9llo \u2013 w\u00f6rld \U0001f600"])[0]
+    prefixes = [tokens[:i] for i in range(1, len(tokens) + 1)]
+
+    assert tokenizer.decode(prefixes) == naive.decode(prefixes)
