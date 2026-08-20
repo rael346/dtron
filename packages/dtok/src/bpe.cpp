@@ -196,7 +196,7 @@ bool chunk_contains(const std::vector<Token>& chunk, Pair pair) {
   return false;
 }
 
-static std::vector<std::pair<Token, Token>> train_merges(
+std::vector<std::pair<Token, Token>> train_from_chunks(
   const std::unordered_map<std::string, uint64_t>& chunk_count,
   size_t n_merges
 ) {
@@ -257,7 +257,7 @@ static std::vector<std::pair<Token, Token>> train_merges(
         // created and then deleted immediately after, which is when two
         // max_pair are next to each other. in this case there is no reason to
         // keep those pairs
-        if (count == 0) continue;
+        if (count == 0 || delta == max_pair) continue;
 
         changed_pairs.insert(delta);
 
@@ -548,13 +548,6 @@ bpe_from_merges(const std::vector<std::pair<Token, Token>>& merges) {
   }
 
   return self;
-}
-
-BPETokenizer bpe_from_chunks(
-  const std::unordered_map<std::string, uint64_t>& chunk_count,
-  size_t n_merges
-) {
-  return bpe_from_merges(train_merges(chunk_count, n_merges));
 }
 
 /// A merge is never repeated: once a pair is merged every occurrence is

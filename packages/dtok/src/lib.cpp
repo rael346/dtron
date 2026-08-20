@@ -10,18 +10,18 @@ namespace nb = nanobind;
 using namespace nb::literals;
 
 NB_MODULE(lib, m) {
-  nb::class_<BPETokenizer>(m, "BPETokenizer")
-    .def_static(
-      "from_chunks",
-      &bpe_from_chunks,
-      "chunk_count"_a,
-      "n_merges"_a,
-      // arguments are cast before the guard takes effect, so releasing here is
-      // safe and keeps the training loop off the GIL
-      nb::call_guard<nb::gil_scoped_release>(),
-      "Train a tokenizer from a chunk -> weight table."
-    )
+  m.def(
+    "train_from_chunks",
+    &train_from_chunks,
+    "chunk_count"_a,
+    "n_merges"_a,
+    // arguments are cast before the guard takes effect, so releasing here is
+    // safe and keeps the training loop off the GIL
+    nb::call_guard<nb::gil_scoped_release>(),
+    "Train a tokenizer from a chunk -> weight table."
+  );
 
+  nb::class_<BPETokenizer>(m, "BPETokenizer")
     .def_static(
       "from_merges",
       &bpe_from_merges,

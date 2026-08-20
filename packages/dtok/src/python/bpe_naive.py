@@ -55,6 +55,14 @@ def get_merges(chunks: list[Chunk], n_merges: int):
     return merges
 
 
+def train_from_chunks(chunk_count: dict[str, int], n_merges: int):
+    chunks = [
+        Chunk(list(chunk_bytes.encode("utf-8")), weight)
+        for chunk_bytes, weight in chunk_count.items()
+    ]
+    return get_merges(chunks, n_merges)
+
+
 class BPETokenizerNaive:
     """The reference implementation the C++ BPETokenizer is checked against.
 
@@ -83,19 +91,6 @@ class BPETokenizerNaive:
         for left, right in merges:
             self.vocab.append(self.vocab[left] + self.vocab[right])
         self.vocab.extend(special.encode("utf-8") for special in specials)
-
-    @staticmethod
-    def from_chunks(
-        chunk_count: dict[str, int],
-        n_merges: int,
-        specials: list[str] = SPECIALS,
-        split_regex: str = GPT4_SPLIT_PATTERN,
-    ) -> BPETokenizerNaive:
-        chunks = [
-            Chunk(list(chunk_bytes.encode("utf-8")), weight)
-            for chunk_bytes, weight in chunk_count.items()
-        ]
-        return BPETokenizerNaive(get_merges(chunks, n_merges), specials, split_regex)
 
     @staticmethod
     def from_merges(

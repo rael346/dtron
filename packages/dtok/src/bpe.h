@@ -10,6 +10,11 @@ using Token = uint32_t;
 /// a (left, right) token pair packed into one key
 using Pair = uint64_t;
 
+std::vector<std::pair<Token, Token>> train_from_chunks(
+  const std::unordered_map<std::string, uint64_t>& chunk_count,
+  size_t n_merges
+);
+
 struct BPETokenizer {
   /// packed pair -> merge index; merge i produces token 256 + i
   std::unordered_map<Pair, uint32_t> merge_table;
@@ -17,11 +22,6 @@ struct BPETokenizer {
   /// the special tokens
   std::vector<std::string> vocab;
 };
-
-BPETokenizer bpe_from_chunks(
-  const std::unordered_map<std::string, uint64_t>& chunk_count,
-  size_t n_merges
-);
 
 /// The merge list is assumed well formed: merge i references only tokens below
 /// 256 + i, and no pair repeats. Both hold for anything bpe_from_chunks
