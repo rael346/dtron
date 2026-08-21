@@ -63,7 +63,7 @@ def train_from_chunks(chunk_count: dict[str, int], n_merges: int):
     return get_merges(chunks, n_merges)
 
 
-class BPETokenizerNaive:
+class BPETokenizer:
     """The reference implementation the C++ BPETokenizer is checked against.
 
     Same surface as BPETokenizer, minus the n_threads arguments: this one is
@@ -97,8 +97,8 @@ class BPETokenizerNaive:
         merges: list[Pair],
         specials: list[str] = SPECIALS,
         split_regex: str = GPT4_SPLIT_PATTERN,
-    ) -> BPETokenizerNaive:
-        return BPETokenizerNaive(merges, specials, split_regex)
+    ) -> BPETokenizer:
+        return BPETokenizer(merges, specials, split_regex)
 
     def encode(self, texts: list[str]) -> list[list[int]]:
         encoded: list[list[int]] = []

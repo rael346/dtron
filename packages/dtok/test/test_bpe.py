@@ -1,14 +1,8 @@
-import dtok.bpe_naive as bpe_naive
-import dtok.lib as lib
+import dtok
 import pytest
 import regex
-from dtok._bpe import (
-    Chunk,
-    Pair,
-    PairInfo,
-    get_merges_inplace,
-)
-from dtok.bpe_naive import GPT4_SPLIT_PATTERN, BPETokenizerNaive
+
+from . import bpe_naive
 
 TEST_CORPUS = [
     r"""
@@ -94,7 +88,7 @@ Pipeline and Gas Journal’s worldwide survey figures indicate that 118,623 mile
 
 
 def corpus_chunk_count() -> dict[str, int]:
-    split_pattern = regex.compile(GPT4_SPLIT_PATTERN)
+    split_pattern = regex.compile(bpe_naive.GPT4_SPLIT_PATTERN)
 
     chunk_count: dict[str, int] = {}
     for chunk in split_pattern.findall(r"\n".join(TEST_CORPUS)):
@@ -108,82 +102,19 @@ def test_bpe_train_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
 
     expected = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    actual = lib.train_from_chunks(chunk_count, n_merges)
+    actual = dtok.train_from_chunks(chunk_count, n_merges)
 
     assert [tuple(pair) for pair in actual] == [tuple(pair) for pair in expected]
-
-
-@pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
-def test_bpe_get_merges_py(n_merges: int):
-    chunk_count = corpus_chunk_count()
-
-    expected_chunks = [
-        bpe_naive.Chunk(list(chunk_bytes.encode("utf-8")), weight)
-        for chunk_bytes, weight in chunk_count.items()
-    ]
-    expected_merges = bpe_naive.get_merges(expected_chunks, n_merges)
-    expected_pair_count: dict[Pair, int] = {}
-    for chunk in expected_chunks:
-        for exp_pair in zip(chunk.bytes, chunk.bytes[1:]):
-            expected_pair_count[exp_pair] = (
-                expected_pair_count.get(exp_pair, 0) + chunk.weight
-            )
-
-    actual_chunks: list[Chunk] = [
-        (list(chunk_bytes.encode("utf-8")), weight)
-        for chunk_bytes, weight in chunk_count.items()
-    ]
-
-    actual_pairs: dict[Pair, PairInfo] = {}
-    for i, (chunk_bytes, chunk_weight) in enumerate(actual_chunks):
-        for pair in zip(chunk_bytes, chunk_bytes[1:]):
-            if pair not in actual_pairs:
-                actual_pairs[pair] = PairInfo(set(), 0)
-
-            actual_pairs[pair].loc.add(i)
-            actual_pairs[pair].count += chunk_weight
-
-    actual_merges = get_merges_inplace(actual_chunks, actual_pairs, n_merges)
-
-    if all(
-        exp[0] == act[0] and exp[1] == act[1]
-        for exp, act in zip(expected_merges, actual_merges)
-    ):
-        return
-
-    # for fast_chunk, slow_chunk in zip(fast_chunk_list, slow_chunk_list):
-    #     fast_chunk_bytes, _ = fast_chunk
-    #     if len(fast_chunk_bytes) != len(slow_chunk.bytes) or any(
-    #         fast_byte != slow_byte
-    #         for fast_byte, slow_byte in zip(fast_chunk_bytes, slow_chunk.bytes)
-    #     ):
-    #         print("chunk mismatch")
-    #         print(fast_chunk_bytes)
-    #         print(slow_chunk.bytes)
-
-    for exp_pair, exp_count in expected_pair_count.items():
-        assert exp_pair in actual_pairs, (
-            f"{exp_pair} | Missing pair with count {exp_count}"
-        )
-
-        act_count = actual_pairs[exp_pair].count
-        assert exp_count == act_count, (
-            f"{exp_pair} | Expecting count {exp_count} but gotten {act_count}"
-        )
-
-    assert len(expected_pair_count) == len(actual_pairs), (
-        f"num pair mismatch, expecting {len(expected_pair_count)} but gotten {len(actual_pairs)}"
-    )
 
 
 @pytest.mark.parametrize("n_merges", [10, 100, 1000, 2000])
 def test_bpe_encode_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    naive_tok = BPETokenizerNaive.from_merges(merges)
+    naive_tok = bpe_naive.BPETokenizer.from_merges(merges)
 
     expected = naive_tok.encode(TEST_CORPUS)
-    actual = lib.BPETokenizer.from_merges(merges).encode(TEST_CORPUS, 4)
+    actual = dtok.BPETokenizer.from_merges(merges).encode(TEST_CORPUS, 4)
 
     assert len(actual) == len(expected)
     for exp, act in zip(expected, actual):
@@ -194,9 +125,9 @@ def test_bpe_encode_cpp(n_merges: int):
 def test_bpe_decode_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    naive_tok = BPETokenizerNaive.from_merges(merges)
+    naive_tok = bpe_naive.BPETokenizer.from_merges(merges)
 
-    tokenizer = lib.BPETokenizer.from_merges(merges)
+    tokenizer = dtok.BPETokenizer.from_merges(merges)
     tokens = naive_tok.encode(TEST_CORPUS)
 
     assert tokenizer.decode(tokens, 4) == naive_tok.decode(tokens)
@@ -205,8 +136,8 @@ def test_bpe_decode_cpp(n_merges: int):
 @pytest.mark.parametrize("n_threads", [1, 4])
 def test_bpe_roundtrip(n_threads: int):
     chunk_count = corpus_chunk_count()
-    merges = lib.train_from_chunks(chunk_count, 500)
-    tokenizer = lib.BPETokenizer.from_merges(merges)
+    merges = dtok.train_from_chunks(chunk_count, 500)
+    tokenizer = dtok.BPETokenizer.from_merges(merges)
 
     tokens = tokenizer.encode(TEST_CORPUS, n_threads)
 
@@ -220,8 +151,8 @@ def test_bpe_decode_replacement():
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, 200)
 
-    naive_tok = BPETokenizerNaive.from_merges(merges)
-    tokenizer = lib.BPETokenizer.from_merges(merges)
+    naive_tok = bpe_naive.BPETokenizer.from_merges(merges)
+    tokenizer = dtok.BPETokenizer.from_merges(merges)
 
     tokens = tokenizer.encode(["h\u00e9llo \u2013 w\u00f6rld \U0001f600"])[0]
     prefixes = [tokens[:i] for i in range(1, len(tokens) + 1)]

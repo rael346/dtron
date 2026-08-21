@@ -4,22 +4,19 @@ channels = ["conda-forge"]
 name = "dtron"
 platforms = [
   # { platform = "linux-64", cuda = "13.2", glibc = "2.39", linux = "7.0.0", __archspec = "1=skylake" },
-  { platform = "linux-64", cuda = "13.2" },
+  { name = "linux-64-cuda", platform = "linux-64", cuda = "13.2" },
+  { name = "osx-arm64-mlx", platform = "osx-arm64", macos = "26.0" },
 ]
 version = "0.1.0"
 preview = ["pixi-build"]
 
 [workspace.dependencies]
 python = ">=3.14.0,<3.15"
+rich = ">=15.0.0,<16"
+pytest = ">=9.1.1,<10"
 
 [dependencies]
 dtron = { path = "." }
-
-[pypi-dependencies]
-nvidia-cutlass-dsl = { version = ">=4.7.0, <5", extras = ["cu13"] }
-
-[package.build]
-backend = { name = "pixi-build-python", version = "0.*" }
 
 [package.host-dependencies]
 uv-build = ">=0.12.3,<0.13"
@@ -28,7 +25,40 @@ python = { workspace = true }
 [package.run-dependencies]
 dtok = { path = "packages/dtok" }
 numpy = ">=2.5.1,<3"
-pytorch-gpu = "*"
+rich = { workspace = true }
+requests = ">=2.34.2,<3"
+
+[package.build]
+backend = { name = "pixi-build-python", version = "0.*" }
 
 [tasks]
 start = "dtron-main"
+
+[feature.cuda]
+platforms = ["linux-64-cuda"]
+
+[feature.cuda.dependencies]
+pytorch-gpu = ">=2.13.0,<3"
+
+[feature.cuda.pypi-dependencies]
+nvidia-cutlass-dsl = { version = ">=4.7.0, <5", extras = ["cu13"] }
+
+[feature.cuda.tasks]
+
+[feature.mlx]
+platforms = ["osx-arm64-mlx"]
+
+[feature.mlx.dependencies]
+mlx = ">=0.32.0,<1"
+
+[feature.mlx.tasks]
+
+[feature.test.dependencies]
+pytest = { workspace = true }
+regex = ">=2026.7.19,<2027"
+
+[environments]
+linux-cuda = { features = ["cuda"], solve-group = "prod-group" }
+linux-cuda-dev = { features = ["cuda", "test"], solve-group = "prod-group" }
+osx-mlx = { features = ["mlx"], solve-group = "prod-group" }
+osx-mlx-dev = { features = ["mlx", "test"], solve-group = "prod-group" }

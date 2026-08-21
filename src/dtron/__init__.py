@@ -4,7 +4,6 @@ from torch.nn.attention.varlen import varlen_attn
 
 
 def main():
-    print(dtok.add(2, 3))
     print(torch.cuda.is_available())
 
     device = "cuda"

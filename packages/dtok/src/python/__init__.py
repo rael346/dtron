@@ -1,3 +1,3 @@
-from dtok.lib import BPETokenizer
+from dtok.lib import BPETokenizer, train_from_chunks
 
-__all__ = ["BPETokenizer"]
+__all__ = ["BPETokenizer", "train_from_chunks"]
