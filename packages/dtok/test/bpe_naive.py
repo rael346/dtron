@@ -63,7 +63,7 @@ def train_from_chunks(chunk_count: dict[str, int], n_merges: int):
     return get_merges(chunks, n_merges)
 
 
-class BPETokenizer:
+class Tokenizer:
     """The reference implementation the C++ BPETokenizer is checked against.
 
     Same surface as BPETokenizer, minus the n_threads arguments: this one is
@@ -74,8 +74,8 @@ class BPETokenizer:
     def __init__(
         self,
         merges: list[Pair],
-        specials: list[str],
-        split_regex: str,
+        specials: list[str] = SPECIALS,
+        split_regex: str = GPT4_SPLIT_PATTERN,
     ):
         self.merges = merges
         self.specials = specials
@@ -84,58 +84,42 @@ class BPETokenizer:
             "(" + "|".join(regex.escape(k) for k in specials) + ")"
         )
         self.merge_table: dict[Pair, int] = {p: idx for idx, p in enumerate(merges)}
-
-        # 256 single bytes, one entry per merge, then the specials, matching
-        # the layout of the C++ vocab
         self.vocab = [bytes([i]) for i in range(256)]
         for left, right in merges:
             self.vocab.append(self.vocab[left] + self.vocab[right])
         self.vocab.extend(special.encode("utf-8") for special in specials)
 
-    @staticmethod
-    def from_merges(
-        merges: list[Pair],
-        specials: list[str] = SPECIALS,
-        split_regex: str = GPT4_SPLIT_PATTERN,
-    ) -> BPETokenizer:
-        return BPETokenizer(merges, specials, split_regex)
+    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+        return [self.encode(text) for text in texts]
 
-    def encode(self, texts: list[str]) -> list[list[int]]:
-        encoded: list[list[int]] = []
-        for text in texts:
-            special_chunks = self.special_pattern.split(text) if self.specials else text
-            ids: list[int] = []
-            for part in special_chunks:
-                if part in self.specials:
-                    ids.append(256 + len(self.merges) + self.specials.index(part))
-                    continue
+    def encode(self, text: str) -> list[int]:
+        special_chunks = self.special_pattern.split(text) if self.specials else text
+        ids: list[int] = []
+        for part in special_chunks:
+            if part in self.specials:
+                ids.append(256 + len(self.merges) + self.specials.index(part))
+                continue
 
-                for text_chunk in self.split_pattern.findall(part):
-                    ids.extend(self.encode_text_chunk(text_chunk))
+            for text_chunk in self.split_pattern.findall(part):
+                tokens = list(text_chunk.encode("utf-8"))
+                while len(tokens) >= 2:
+                    pairs = zip(tokens, tokens[1:])
 
-            encoded.append(ids)
+                    pair = min(
+                        pairs, key=lambda p: self.merge_table.get(p, float("inf"))
+                    )
+                    if pair not in self.merge_table:
+                        break
 
-        return encoded
+                    tokens = merge(tokens, pair, 256 + self.merge_table[pair])
 
-    def encode_text_chunk(self, text_chunk: str) -> list[int]:
-        tokens = list(text_chunk.encode("utf-8"))
-        while len(tokens) >= 2:
-            pairs = zip(tokens, tokens[1:])
+                ids.extend(tokens)
+        return ids
 
-            pair = min(pairs, key=lambda p: self.merge_table.get(p, float("inf")))
-            if pair not in self.merge_table:
-                break
+    def decode_batch(self, batch: list[list[int]]) -> list[str]:
+        return [self.decode(sequence) for sequence in batch]
 
-            tokens = merge(tokens, pair, 256 + self.merge_table[pair])
-        return tokens
-
-    def decode(self, tokens: list[list[int]]) -> list[str]:
-        # the specials sit at the tail of the vocab, so this is one flat
-        # lookup; a sequence sliced mid-character decodes to invalid utf-8,
-        # which errors="replace" turns into U+FFFD just as the C++ side does
-        return [
-            b"".join(self.vocab[token] for token in sequence).decode(
-                "utf-8", errors="replace"
-            )
-            for sequence in tokens
-        ]
+    def decode(self, sequence: list[int]) -> str:
+        return b"".join(self.vocab[token] for token in sequence).decode(
+            "utf-8", errors="replace"
+        )

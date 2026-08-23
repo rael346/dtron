@@ -1,18 +1,46 @@
-#include <ctre-unicode.hpp>
-
-#include "bpe.h"
-
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
+#include <format>
+#include <functional>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include <carquet/carquet.h>
+#include <ctre-unicode.hpp>
+#include <nanobind/nanobind.h>
+
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/string_view.h>
+#include <nanobind/stl/unordered_map.h>
+#include <nanobind/stl/vector.h>
+
+namespace nb = nanobind;
+using namespace nb::literals;
+
+using Token = uint32_t;
+/// a (left, right) token pair packed into one key
+using Pair = uint64_t;
+
+struct Tokenizer {
+  /// packed pair -> merge index; merge i produces token 256 + i
+  std::unordered_map<Pair, uint32_t> merge_table;
+  /// token id -> its bytes: the 256 single bytes, one entry per merge, then
+  /// the special tokens
+  std::vector<std::string> vocab;
+};
 
 inline Pair make_pair(Token l, Token r) {
   return (static_cast<Pair>(l) << 32) | static_cast<Pair>(r);
@@ -101,10 +129,7 @@ void heapPush(PairHeap& self, Pair new_pair, int64_t count) {
   self.id_counter += 1;
 }
 
-// NOTE: std::optional works here too but since
-// static analysis doesn't allow short circuit with it
-// the code is a bit more bloated than needs to
-bool heapPop(PairHeap& self, Pair& out) {
+std::optional<Pair> heapPop(PairHeap& self) {
   while (!self.heap.empty()) {
     const PairItem item = self.heap.top();
     self.heap.pop();
@@ -115,12 +140,11 @@ bool heapPop(PairHeap& self, Pair& out) {
       continue;
     }
 
-    out = item.pair;
-    self.pair_to_id.erase(out);
-    return true;
+    self.pair_to_id.erase(item.pair);
+    return item.pair;
   }
 
-  return false;
+  return std::nullopt;
 }
 
 using Deltas = std::vector<std::pair<Pair, int64_t>>;
@@ -196,25 +220,14 @@ bool chunk_contains(const std::vector<Token>& chunk, Pair pair) {
   return false;
 }
 
-std::vector<std::pair<Token, Token>> train_from_chunks(
-  const std::unordered_map<std::string, uint64_t>& chunk_count,
-  size_t n_merges
-) {
-  // turn the string into bytes
-  std::vector<Chunk> chunks;
-  chunks.reserve(chunk_count.size());
-  for (const auto& [text, weight] : chunk_count) {
-    std::vector<Token> bytes;
-    bytes.reserve(text.size());
-    for (const unsigned char c : text) {
-      bytes.push_back(static_cast<Token>(c));
-    }
-    chunks.emplace_back(std::move(bytes), weight);
-  }
-
+/// Takes the chunk list by value so the caller can hand over its only copy:
+/// train_from_dataset builds one straight from its count table and has no
+/// reason to keep the chunk strings alive through training.
+std::vector<std::pair<Token, Token>>
+train_from_chunk_list(std::vector<Chunk> chunks, size_t n_merges) {
   // get each pair count and which Chunk they are in
   std::unordered_map<Pair, PairInfo> pairs;
-  pairs.reserve(chunk_count.size());
+  pairs.reserve(chunks.size());
   for (size_t i = 0; i < chunks.size(); i++) {
     const auto& bytes = chunks[i].tokens;
     for (size_t j = 0; j + 1 < bytes.size(); ++j) {
@@ -234,8 +247,9 @@ std::vector<std::pair<Token, Token>> train_from_chunks(
   // delta (which avoid bloating the heap)
   std::unordered_set<Pair> changed_pairs;
   for (size_t i = 0; i < n_merges; ++i) {
-    Pair max_pair = 0;
-    if (!heapPop(pair_heap, max_pair)) break;
+    const auto popped = heapPop(pair_heap);
+    if (!popped) break;
+    const Pair max_pair = *popped;
 
     merges.emplace_back(get_left(max_pair), get_right(max_pair));
 
@@ -289,14 +303,33 @@ std::vector<std::pair<Token, Token>> train_from_chunks(
   return merges;
 }
 
+std::vector<std::pair<Token, Token>> train_from_chunks(
+  const std::unordered_map<std::string, uint64_t>& chunk_count,
+  size_t n_merges
+) {
+  std::vector<Chunk> chunks;
+  chunks.reserve(chunk_count.size());
+  for (const auto& [text, weight] : chunk_count) {
+    std::vector<Token> bytes;
+    bytes.reserve(text.size());
+    for (const unsigned char byte : text) {
+      bytes.push_back(static_cast<Token>(byte));
+    }
+    chunks.emplace_back(std::move(bytes), weight);
+  }
+  return train_from_chunk_list(std::move(chunks), n_merges);
+}
+
 /// The GPT-4 split pattern. Two deviations from the python source in
 /// test_bpe.py, both required and both behaviour preserving: the VERBOSE
 /// comments and whitespace are stripped, and `'(?i:[sdmt]|ll|ve|re)` is
 /// expanded by hand because CTRE's grammar has no rule for scoped `(?i:...)`
 /// mode groups, only bare `(?i)` switches.
-static constexpr ctll::fixed_string SPLIT_PATTERN{
+#define DTOK_SPLIT_PATTERN                                                     \
   R"('(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}|[ ]?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)"
-};
+
+static constexpr ctll::fixed_string SPLIT_PATTERN{DTOK_SPLIT_PATTERN};
+static constexpr std::string_view SPLIT_PATTERN_SRC{DTOK_SPLIT_PATTERN};
 
 static constexpr std::array<std::string_view, 5> SPECIALS{
   "<|endoftext|>",
@@ -387,9 +420,8 @@ std::vector<Token> encode_chunk(
 }
 
 std::vector<Token> encode_one(
+  const Tokenizer& self,
   std::string_view text,
-  const std::unordered_map<Pair, uint32_t>& ranks,
-  size_t n_merges,
   std::unordered_map<std::string_view, std::vector<Token>>& cache
 ) {
   const auto* base = reinterpret_cast<const char8_t*>(text.data());
@@ -414,7 +446,7 @@ std::vector<Token> encode_one(
 
       auto it = cache.find(chunk);
       if (it == cache.end()) {
-        it = cache.emplace(chunk, encode_chunk(chunk, ranks)).first;
+        it = cache.emplace(chunk, encode_chunk(chunk, self.merge_table)).first;
       }
       out.insert(out.end(), it->second.begin(), it->second.end());
     }
@@ -426,7 +458,7 @@ std::vector<Token> encode_one(
     const std::string_view matched = text.substr(offset, size);
     for (size_t i = 0; i < SPECIALS.size(); i++) {
       if (SPECIALS[i] == matched) {
-        out.push_back(static_cast<Token>(256 + n_merges + i));
+        out.push_back(static_cast<Token>(256 + self.merge_table.size() + i));
         break;
       }
     }
@@ -437,35 +469,29 @@ std::vector<Token> encode_one(
   return out;
 }
 
-std::vector<std::vector<Token>> bpe_encode(
-  const BPETokenizer& self,
-  const std::vector<std::string>& texts,
+std::vector<std::vector<Token>> encode_batch(
+  const Tokenizer& self,
+  const std::vector<std::string>& batch,
   int n_threads
 ) {
   if (n_threads < 1)
     throw std::invalid_argument("n_threads must be at least 1");
 
-  if (texts.empty()) throw std::invalid_argument("text must be at least 1");
+  if (batch.empty()) throw std::invalid_argument("text must be at least 1");
 
   if (self.merge_table.empty())
     throw std::invalid_argument("the tokenizer has no merges");
 
-  std::vector<std::vector<Token>> out(texts.size());
+  std::vector<std::vector<Token>> out(batch.size());
 
   std::atomic<size_t> next{0};
   const auto run = [&] {
     std::unordered_map<std::string_view, std::vector<Token>> cache;
-    for (size_t i = next.fetch_add(1); i < texts.size();
+    for (size_t i = next.fetch_add(1); i < batch.size();
          i = next.fetch_add(1)) {
-      out[i] =
-        encode_one(texts[i], self.merge_table, self.merge_table.size(), cache);
+      out[i] = encode_one(self, batch[i], cache);
     }
   };
-
-  if (n_threads == 1) {
-    run();
-    return out;
-  }
 
   {
     std::vector<std::jthread> pool;
@@ -473,43 +499,51 @@ std::vector<std::vector<Token>> bpe_encode(
     for (int i = 1; i < n_threads; i++) {
       pool.emplace_back(run);
     }
+    // the caller is the last worker, so n_threads is honoured exactly. pool
+    // joins as it leaves this scope, which is what makes out safe to read below
     run();
   }
 
   return out;
 }
 
-std::vector<std::string> bpe_decode(
-  const BPETokenizer& self,
-  const std::vector<std::vector<Token>>& tokens,
+std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
+  if (self.merge_table.empty())
+    throw std::invalid_argument("the tokenizer has no merges");
+
+  std::unordered_map<std::string_view, std::vector<Token>> cache;
+  return encode_one(self, text, cache);
+}
+
+/// Returns the raw bytes of each sequence, which may be invalid utf-8 where a
+/// sequence was sliced mid-character. The NB_MODULE below does the str
+/// conversion.
+std::vector<std::string> decode_batch(
+  const Tokenizer& self,
+  const std::vector<std::vector<Token>>& batch,
   int n_threads
 ) {
   if (n_threads < 1)
     throw std::invalid_argument("n_threads must be at least 1");
 
-  if (tokens.empty()) throw std::invalid_argument("tokens must be at least 1");
+  if (batch.empty()) throw std::invalid_argument("tokens must be at least 1");
 
-  std::vector<std::string> out(tokens.size());
+  std::vector<std::string> out(batch.size());
 
   std::atomic<size_t> next{0};
   const auto run = [&] {
-    for (size_t i = next.fetch_add(1); i < tokens.size();
+    for (size_t i = next.fetch_add(1); i < batch.size();
          i = next.fetch_add(1)) {
       // the specials sit at the tail of the vocab, so they need no special
       // case here; this is one flat lookup per token
       std::string& raw = out[i];
-      raw.reserve(tokens[i].size() * 4);
-      for (const Token token : tokens[i]) {
+      raw.reserve(batch[i].size() * 4);
+      for (const Token token : batch[i]) {
         raw += self.vocab[token];
       }
     }
   };
 
-  if (n_threads == 1) {
-    run();
-    return out;
-  }
-
   {
     std::vector<std::jthread> pool;
     pool.reserve(n_threads - 1);
@@ -522,10 +556,19 @@ std::vector<std::string> bpe_decode(
   return out;
 }
 
-BPETokenizer
-bpe_from_merges(const std::vector<std::pair<Token, Token>>& merges) {
-  BPETokenizer self;
+std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
+  std::string raw;
+  raw.reserve(tokens.size() * 4);
+  for (const Token token : tokens) {
+    raw += self.vocab[token];
+  }
+  return raw;
+}
 
+void init_tokenizer(
+  Tokenizer& self,
+  const std::vector<std::pair<Token, Token>>& merges
+) {
   self.merge_table.reserve(merges.size() * 2);
   for (uint32_t i = 0; i < merges.size(); i++) {
     self.merge_table.emplace(make_pair(merges[i].first, merges[i].second), i);
@@ -546,6 +589,298 @@ bpe_from_merges(const std::vector<std::pair<Token, Token>>& merges) {
   for (const auto special : SPECIALS) {
     self.vocab.emplace_back(special);
   }
+}
 
-  return self;
+/// chunk -> how many times it occurred.
+///
+/// Keyed on u8string because that is what the split pattern matches in, so the
+/// whole counting path stays in utf-8 and the bytes are reinterpreted just
+/// once, where a row is handed to ctre. Deliberately a plain map: split chunks
+/// are short enough to live in the small-string buffer, so a transparent-hash
+/// map keyed by a view would save no allocation.
+using ChunkCount = std::unordered_map<std::u8string, uint64_t>;
+
+[[nodiscard]] std::optional<std::string>
+count_chunks(const std::filesystem::path& path, ChunkCount& out) {
+  carquet_error_t err = CARQUET_ERROR_INIT;
+
+  carquet_reader_options_t opts;
+  carquet_reader_options_init(&opts);
+  opts.use_mmap = true;
+  opts.verify_checksums = false;
+  opts.num_threads = 1;
+
+  carquet_reader_t* reader = carquet_reader_open(path.c_str(), &opts, &err);
+  if (!reader) return "could not open " + path.string() + ": " + err.message;
+
+  carquet_batch_reader_config_t cfg;
+  carquet_batch_reader_config_init(&cfg);
+  const char* const columns[] = {"text"};
+  cfg.column_names = columns;
+  cfg.num_column_names = 1;
+  cfg.use_mmap = true;
+  cfg.num_threads = 1;
+
+  carquet_batch_reader_t* br = carquet_batch_reader_create(reader, &cfg, &err);
+  if (!br) {
+    carquet_reader_close(reader);
+    return "could not batch read " + path.string() + ": " + err.message;
+  }
+
+  carquet_row_batch_t* batch = NULL;
+  while (carquet_batch_reader_next(br, &batch) == CARQUET_OK && batch) {
+    const void* data;
+    const uint8_t* nulls;
+    int64_t count;
+    if (carquet_row_batch_column(batch, 0, &data, &nulls, &count)
+        != CARQUET_OK) {
+      carquet_row_batch_free(batch);
+      carquet_batch_reader_free(br);
+      carquet_reader_close(reader);
+      return "could not read the `text` column of " + path.string();
+    }
+
+    const auto* texts = static_cast<const carquet_byte_array_t*>(data);
+    for (int64_t i = 0; i < count; i++) {
+      // skips nulls and empty rows
+      if (texts[i].length == 0) continue;
+
+      // carquet hands out uint8_t,
+      // and ctre only walks utf-8 through a u8string_view
+      const std::u8string_view row(
+        reinterpret_cast<const char8_t*>(texts[i].data),
+        static_cast<size_t>(texts[i].length)
+      );
+
+      for (const auto match : ctre::search_all<SPLIT_PATTERN>(row)) {
+        out.try_emplace(std::u8string(match), 0).first->second += 1;
+      }
+    }
+
+    carquet_row_batch_free(batch);
+    batch = NULL;
+  }
+
+  carquet_batch_reader_free(br);
+  carquet_reader_close(reader);
+  return std::nullopt;
+}
+
+/// Builds the chunk -> count table from the shards of dataset_path, then trains
+/// on it. shards is a half open [first, last) range of indices, each naming a
+/// file `shard_{index:05}.parquet` that must have a `text` column.
+///
+/// Reading and splitting are spread over n_threads workers, one file per unit
+/// of work; the result does not depend on n_threads.
+std::vector<std::pair<Token, Token>> train_from_dataset(
+  const std::string& dataset_path,
+  std::pair<size_t, size_t> shards,
+  size_t n_merges,
+  int n_threads
+) {
+  if (n_threads < 1)
+    throw std::invalid_argument("n_threads must be at least 1");
+
+  const auto [first, last] = shards;
+  if (first >= last)
+    throw std::invalid_argument(
+      "shards must be a non empty [first, last) range, got ["
+      + std::to_string(first) + ", " + std::to_string(last) + ")"
+    );
+
+  namespace fs = std::filesystem;
+
+  std::error_code code;
+  if (!fs::is_directory(dataset_path, code))
+    throw std::invalid_argument(dataset_path + " is not a directory");
+
+  std::vector<fs::path> files;
+  files.reserve(last - first);
+  for (size_t i = first; i < last; i++) {
+    fs::path shard =
+      fs::path(dataset_path) / std::format("shard_{:05}.parquet", i);
+    if (!fs::is_regular_file(shard, code))
+      throw std::invalid_argument(shard.string() + " is not a file");
+    files.push_back(std::move(shard));
+  }
+
+  std::vector<ChunkCount> counts(n_threads);
+  std::atomic<size_t> next{0};
+  std::atomic<bool> stop{false};
+  std::vector<std::optional<std::string>> errors(n_threads);
+
+  const auto run = [&](ChunkCount& out, std::optional<std::string>& error) {
+    for (size_t i = next.fetch_add(1); i < files.size();
+         i = next.fetch_add(1)) {
+      if (stop.load(std::memory_order_relaxed)) break;
+
+      if (auto failure = count_chunks(files[i], out)) {
+        error = std::move(failure);
+        stop.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+  };
+
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(n_threads - 1);
+    for (int i = 1; i < n_threads; i++) {
+      pool.emplace_back(run, std::ref(counts[i]), std::ref(errors[i]));
+    }
+    run(counts[0], errors[0]);
+  }
+
+  std::vector<std::string> failed;
+  for (auto& error : errors) {
+    if (error) failed.push_back(std::move(*error));
+  }
+
+  if (!failed.empty()) {
+    std::ranges::sort(failed);
+    std::string report =
+      std::format("{} shard(s) could not be counted:", failed.size());
+    for (const auto& message : failed) {
+      report += "\n  " + message;
+    }
+    throw std::runtime_error(report);
+  }
+
+  // merge all local ChunkCount into the first one
+  ChunkCount& merged_count = counts[0];
+  for (size_t i = 1; i < counts.size(); i++) {
+    for (const auto& [chunk, count] : counts[i]) {
+      merged_count[chunk] += count;
+    }
+    // deallocate the map early
+    counts[i] = ChunkCount();
+  }
+
+  // Convert string into tokens for training
+  std::vector<Chunk> chunks;
+  chunks.reserve(merged_count.size());
+  for (const auto& [chunk, count] : merged_count) {
+    std::vector<Token> bytes;
+    bytes.reserve(chunk.size());
+    for (const char8_t byte : chunk) {
+      bytes.push_back(static_cast<Token>(byte));
+    }
+    chunks.emplace_back(std::move(bytes), count);
+  }
+  // deallocate the map early
+  merged_count = ChunkCount();
+
+  return train_from_chunk_list(std::move(chunks), n_merges);
+}
+
+NB_MODULE(bpe, m) {
+  m.attr("SPLIT_PATTERN") = SPLIT_PATTERN_SRC;
+
+  m.attr("SPECIALS") = std::apply(
+    [](const auto... specials) { return nb::make_tuple(specials...); }, SPECIALS
+  );
+
+  m.def(
+    "train_from_chunks",
+    &train_from_chunks,
+    "chunk_count"_a,
+    "n_merges"_a,
+    nb::call_guard<nb::gil_scoped_release>(),
+    "Train a tokenizer from a chunk -> weight table."
+  );
+
+  m.def(
+    "train_from_dataset",
+    &train_from_dataset,
+    "dataset_path"_a,
+    "shard_range"_a,
+    "n_merges"_a,
+    "n_threads"_a = 1,
+    nb::call_guard<nb::gil_scoped_release>(),
+    "Train a tokenizer from the shards of dataset_path."
+  );
+
+  nb::class_<Tokenizer>(m, "Tokenizer")
+    .def(
+      "__init__",
+      [](Tokenizer* self, const std::vector<std::pair<Token, Token>>& merges) {
+        new (self) Tokenizer();
+        init_tokenizer(*self, merges);
+      },
+      "merges"_a,
+      "Build a tokenizer from a well-formed merge list."
+    )
+
+    .def(
+      "encode",
+      &encode,
+      "text"_a,
+      nb::call_guard<nb::gil_scoped_release>(),
+      "Encode a single text, returning its tokens."
+    )
+
+    .def(
+      "decode",
+      [](const Tokenizer& self, const std::vector<Token>& tokens) {
+        std::string raw;
+        {
+          nb::gil_scoped_release guard;
+          raw = decode(self, tokens);
+        }
+
+        // see decode_batch below for why the decoding is done here
+        return nb::steal<nb::str>(
+          PyUnicode_DecodeUTF8(raw.data(), raw.size(), "replace")
+        );
+      },
+      "tokens"_a,
+      "Decode a single token sequence. Bytes that are not valid utf-8 are "
+      "replaced with U+FFFD as bytes.decode(\"utf-8\", errors=\"replace\") "
+      "would."
+    )
+
+    .def(
+      "encode_batch",
+      &encode_batch,
+      "texts"_a,
+      "n_threads"_a = 1,
+      nb::call_guard<nb::gil_scoped_release>(),
+      "Encode a batch of texts, returning the tokens of each."
+    )
+
+    .def(
+      "decode_batch",
+      [](
+        const Tokenizer& self,
+        const std::vector<std::vector<Token>>& tokens,
+        int n_threads
+      ) {
+        std::vector<std::string> raw;
+        {
+          nb::gil_scoped_release guard;
+          raw = decode_batch(self, tokens, n_threads);
+        }
+
+        // a sequence can be sliced mid-character, so the bytes are not always
+        // valid utf-8. this is the function bytes.decode(errors="replace")
+        // itself dispatches to, which is cheaper and more faithful than
+        // sanitising in C++ and then letting nanobind validate all over again.
+        // vector<nb::str> rather than nb::list so the stub says list[str]
+        std::vector<nb::str> out;
+        out.reserve(raw.size());
+        for (const auto& entry : raw) {
+          out.push_back(
+            nb::steal<nb::str>(
+              PyUnicode_DecodeUTF8(entry.data(), entry.size(), "replace")
+            )
+          );
+        }
+        return out;
+      },
+      "tokens"_a,
+      "n_threads"_a = 1,
+      "Decode a batch of token sequences. Bytes that are not valid utf-8 are"
+      "replaced with U+FFFD as bytes.decode(\"utf-8\", errors=\"replace\") "
+      "would."
+    );
 }
