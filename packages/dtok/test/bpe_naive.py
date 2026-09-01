@@ -4,16 +4,6 @@ import regex
 
 type Pair = tuple[int, int]
 
-GPT4_SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
-
-SPECIALS = [
-    "<|endoftext|>",
-    "<|fim_prefix|>",
-    "<|fim_middle|>",
-    "<|fim_suffix|>",
-    "<|endofprompt|>",
-]
-
 
 @dataclass
 class Chunk:
@@ -74,8 +64,8 @@ class Tokenizer:
     def __init__(
         self,
         merges: list[Pair],
-        specials: list[str] = SPECIALS,
-        split_regex: str = GPT4_SPLIT_PATTERN,
+        specials: tuple[str],
+        split_regex: str,
     ):
         self.merges = merges
         self.specials = specials

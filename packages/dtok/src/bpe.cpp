@@ -34,14 +34,6 @@ using Token = uint32_t;
 /// a (left, right) token pair packed into one key
 using Pair = uint64_t;
 
-struct Tokenizer {
-  /// packed pair -> merge index; merge i produces token 256 + i
-  std::unordered_map<Pair, uint32_t> merge_table;
-  /// token id -> its bytes: the 256 single bytes, one entry per merge, then
-  /// the special tokens
-  std::vector<std::string> vocab;
-};
-
 inline Pair make_pair(Token l, Token r) {
   return (static_cast<Pair>(l) << 32) | static_cast<Pair>(r);
 }
@@ -326,17 +318,23 @@ std::vector<std::pair<Token, Token>> train_from_chunks(
 /// expanded by hand because CTRE's grammar has no rule for scoped `(?i:...)`
 /// mode groups, only bare `(?i)` switches.
 #define DTOK_SPLIT_PATTERN                                                     \
-  R"('(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}|[ ]?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)"
+  R"('(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}|[ ]?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)"
 
 static constexpr ctll::fixed_string SPLIT_PATTERN{DTOK_SPLIT_PATTERN};
 static constexpr std::string_view SPLIT_PATTERN_SRC{DTOK_SPLIT_PATTERN};
 
-static constexpr std::array<std::string_view, 5> SPECIALS{
-  "<|endoftext|>",
-  "<|fim_prefix|>",
-  "<|fim_middle|>",
-  "<|fim_suffix|>",
-  "<|endofprompt|>",
+static constexpr std::array<std::string_view, 9> SPECIALS{
+  "<|bos|>",
+
+  // finetune specific tokens
+  "<|user_start|>", // user messages
+  "<|user_end|>",
+  "<|assistant_start|>", // assistant messages
+  "<|assistant_end|>",
+  "<|python_start|>", // assistant invokes python REPL tool
+  "<|python_end|>",
+  "<|output_start|>", // python REPL outputs back to assistant
+  "<|output_end|>",
 };
 
 consteval size_t special_pattern_size() {
@@ -364,18 +362,42 @@ consteval auto make_special_pattern() {
 
 static constexpr auto SPECIAL_PATTERN = make_special_pattern();
 
-/// Applies the merges to a single chunk by repeatedly taking the
-/// lowest-ranked adjacent pair.
-///
-/// Equivalent to the python encode, which instead walks every merge in index
-/// order: merge i produces token 256+i, and a merge j can only combine tokens
-/// that already existed when it ran, all below 256+j. So a pair containing
-/// 256+i can only come from some j > i, meaning a merge never creates a pair
-/// ranked lower than itself and both orders visit ranks increasing.
-std::vector<Token> encode_chunk(
-  std::string_view chunk,
-  const std::unordered_map<Pair, uint32_t>& ranks
+struct Tokenizer {
+  /// packed pair -> merge index; merge i produces token 256 + i
+  std::unordered_map<Pair, uint32_t> merge_table;
+  /// token id -> its bytes: the 256 single bytes, one entry per merge, then
+  /// the special tokens
+  std::vector<std::string> vocab;
+};
+
+void init_tokenizer(
+  Tokenizer& self,
+  const std::vector<std::pair<Token, Token>>& merges
 ) {
+  self.merge_table.reserve(merges.size() * 2);
+  for (uint32_t i = 0; i < merges.size(); i++) {
+    self.merge_table.emplace(make_pair(merges[i].first, merges[i].second), i);
+  }
+
+  // 256 single bytes, one entry per merge, then the specials
+  self.vocab.reserve(256 + merges.size() + SPECIALS.size());
+  for (uint32_t i = 0; i < 256; i++) {
+    self.vocab.emplace_back(1, static_cast<char>(i));
+  }
+
+  // merge i produces token 256 + i out of two tokens that already exist, so a
+  // single forward pass has both halves available
+  for (const auto& [l, r] : merges) {
+    self.vocab.emplace_back(self.vocab[l] + self.vocab[r]);
+  }
+
+  for (const auto special : SPECIALS) {
+    self.vocab.emplace_back(special);
+  }
+}
+
+std::vector<Token>
+_encode_chunk(const Tokenizer& self, std::string_view chunk) {
   std::vector<Token> tokens;
   tokens.reserve(chunk.size());
   for (const unsigned char c : chunk) {
@@ -387,8 +409,8 @@ std::vector<Token> encode_chunk(
     Pair best_pair = 0;
     for (size_t i = 0; i + 1 < tokens.size(); i++) {
       const auto pair = make_pair(tokens[i], tokens[i + 1]);
-      if (const auto it = ranks.find(pair);
-          it != ranks.end() && it->second < best_rank) {
+      if (const auto it = self.merge_table.find(pair);
+          it != self.merge_table.end() && it->second < best_rank) {
         best_rank = it->second;
         best_pair = pair;
       }
@@ -419,11 +441,7 @@ std::vector<Token> encode_chunk(
   return tokens;
 }
 
-std::vector<Token> encode_one(
-  const Tokenizer& self,
-  std::string_view text,
-  std::unordered_map<std::string_view, std::vector<Token>>& cache
-) {
+std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
   const auto* base = reinterpret_cast<const char8_t*>(text.data());
 
   std::vector<Token> out;
@@ -444,11 +462,8 @@ std::vector<Token> encode_one(
       const size_t size = static_cast<size_t>(match.end() - match.begin());
       const std::string_view chunk = text.substr(offset, size);
 
-      auto it = cache.find(chunk);
-      if (it == cache.end()) {
-        it = cache.emplace(chunk, encode_chunk(chunk, self.merge_table)).first;
-      }
-      out.insert(out.end(), it->second.begin(), it->second.end());
+      auto seq = _encode_chunk(self, chunk);
+      out.insert(out.end(), seq.begin(), seq.end());
     }
 
     if (!special) break;
@@ -486,10 +501,9 @@ std::vector<std::vector<Token>> encode_batch(
 
   std::atomic<size_t> next{0};
   const auto run = [&] {
-    std::unordered_map<std::string_view, std::vector<Token>> cache;
     for (size_t i = next.fetch_add(1); i < batch.size();
          i = next.fetch_add(1)) {
-      out[i] = encode_one(self, batch[i], cache);
+      out[i] = encode(self, batch[i]);
     }
   };
 
@@ -507,12 +521,13 @@ std::vector<std::vector<Token>> encode_batch(
   return out;
 }
 
-std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
-  if (self.merge_table.empty())
-    throw std::invalid_argument("the tokenizer has no merges");
-
-  std::unordered_map<std::string_view, std::vector<Token>> cache;
-  return encode_one(self, text, cache);
+std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
+  std::string raw;
+  raw.reserve(tokens.size() * 4);
+  for (const Token token : tokens) {
+    raw += self.vocab[token];
+  }
+  return raw;
 }
 
 /// Returns the raw bytes of each sequence, which may be invalid utf-8 where a
@@ -554,41 +569,6 @@ std::vector<std::string> decode_batch(
   }
 
   return out;
-}
-
-std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
-  std::string raw;
-  raw.reserve(tokens.size() * 4);
-  for (const Token token : tokens) {
-    raw += self.vocab[token];
-  }
-  return raw;
-}
-
-void init_tokenizer(
-  Tokenizer& self,
-  const std::vector<std::pair<Token, Token>>& merges
-) {
-  self.merge_table.reserve(merges.size() * 2);
-  for (uint32_t i = 0; i < merges.size(); i++) {
-    self.merge_table.emplace(make_pair(merges[i].first, merges[i].second), i);
-  }
-
-  // 256 single bytes, one entry per merge, then the specials
-  self.vocab.reserve(256 + merges.size() + SPECIALS.size());
-  for (uint32_t i = 0; i < 256; i++) {
-    self.vocab.emplace_back(1, static_cast<char>(i));
-  }
-
-  // merge i produces token 256 + i out of two tokens that already exist, so a
-  // single forward pass has both halves available
-  for (const auto& [l, r] : merges) {
-    self.vocab.emplace_back(self.vocab[l] + self.vocab[r]);
-  }
-
-  for (const auto special : SPECIALS) {
-    self.vocab.emplace_back(special);
-  }
 }
 
 /// chunk -> how many times it occurred.
@@ -674,14 +654,14 @@ count_chunks(const std::filesystem::path& path, ChunkCount& out) {
 /// of work; the result does not depend on n_threads.
 std::vector<std::pair<Token, Token>> train_from_dataset(
   const std::string& dataset_path,
-  std::pair<size_t, size_t> shards,
+  std::pair<size_t, size_t> shard_range,
   size_t n_merges,
   int n_threads
 ) {
   if (n_threads < 1)
     throw std::invalid_argument("n_threads must be at least 1");
 
-  const auto [first, last] = shards;
+  const auto [first, last] = shard_range;
   if (first >= last)
     throw std::invalid_argument(
       "shards must be a non empty [first, last) range, got ["

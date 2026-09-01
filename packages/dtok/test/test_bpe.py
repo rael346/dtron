@@ -113,7 +113,7 @@ def test_bpe_train_cpp(n_merges: int):
 def test_bpe_encode_batch_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    naive_tok = bpe_naive.Tokenizer(merges)
+    naive_tok = bpe_naive.Tokenizer(merges, dtok.bpe.SPECIALS, dtok.bpe.SPLIT_PATTERN)
 
     expected = naive_tok.encode_batch(TEST_CORPUS)
     actual = dtok.bpe.Tokenizer(merges).encode_batch(TEST_CORPUS, 4)
@@ -127,7 +127,7 @@ def test_bpe_encode_batch_cpp(n_merges: int):
 def test_bpe_encode_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    naive_tok = bpe_naive.Tokenizer(merges)
+    naive_tok = bpe_naive.Tokenizer(merges, dtok.bpe.SPECIALS, dtok.bpe.SPLIT_PATTERN)
 
     expected = naive_tok.encode(TEST_CORPUS_SINGLE)
     actual = dtok.bpe.Tokenizer(merges).encode(TEST_CORPUS_SINGLE)
@@ -139,7 +139,7 @@ def test_bpe_encode_cpp(n_merges: int):
 def test_bpe_decode_batch_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    naive_tok = bpe_naive.Tokenizer(merges)
+    naive_tok = bpe_naive.Tokenizer(merges, dtok.bpe.SPECIALS, dtok.bpe.SPLIT_PATTERN)
 
     tokenizer = dtok.bpe.Tokenizer(merges)
     tokens = naive_tok.encode_batch(TEST_CORPUS)
@@ -151,7 +151,7 @@ def test_bpe_decode_batch_cpp(n_merges: int):
 def test_bpe_decode_cpp(n_merges: int):
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, n_merges)
-    naive_tok = bpe_naive.Tokenizer(merges)
+    naive_tok = bpe_naive.Tokenizer(merges, dtok.bpe.SPECIALS, dtok.bpe.SPLIT_PATTERN)
 
     tokenizer = dtok.bpe.Tokenizer(merges)
     tokens = naive_tok.encode(TEST_CORPUS_SINGLE)
@@ -177,7 +177,7 @@ def test_bpe_decode_replacement():
     chunk_count = corpus_chunk_count()
     merges = bpe_naive.train_from_chunks(chunk_count, 200)
 
-    naive_tok = bpe_naive.Tokenizer(merges)
+    naive_tok = bpe_naive.Tokenizer(merges, dtok.bpe.SPECIALS, dtok.bpe.SPLIT_PATTERN)
     tokenizer = dtok.bpe.Tokenizer(merges)
 
     tokens = naive_tok.encode("h\u00e9llo \u2013 w\u00f6rld \U0001f600")
