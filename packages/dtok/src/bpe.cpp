@@ -1,3 +1,4 @@
+#include "carquet/error.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -7,6 +8,7 @@
 #include <functional>
 #include <optional>
 #include <queue>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,6 +23,7 @@
 #include <ctre-unicode.hpp>
 #include <nanobind/nanobind.h>
 
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
@@ -29,8 +32,12 @@
 
 namespace nb = nanobind;
 using namespace nb::literals;
+namespace fs = std::filesystem;
 
-using Token = uint32_t;
+/// signed to match torch, whose embedding layers only index with int32 or
+/// int64. ids run 0 .. 256 + n_merges + SPECIALS.size(), so they are always
+/// non negative and the packing below never sees the sign bit
+using Token = int32_t;
 /// a (left, right) token pair packed into one key
 using Pair = uint64_t;
 
@@ -204,7 +211,7 @@ merge_inplace(std::vector<Token>& chunk, Pair max_pair, Token new_token) {
 bool chunk_contains(const std::vector<Token>& chunk, Pair pair) {
   const Token l = get_left(pair);
   const Token r = get_right(pair);
-  for (size_t i = 0; i < chunk.size() - 1; i++) {
+  for (size_t i = 0; i + 1 < chunk.size(); i++) {
     if (chunk[i] == l && chunk[i + 1] == r) {
       return true;
     }
@@ -324,7 +331,7 @@ static constexpr ctll::fixed_string SPLIT_PATTERN{DTOK_SPLIT_PATTERN};
 static constexpr std::string_view SPLIT_PATTERN_SRC{DTOK_SPLIT_PATTERN};
 
 static constexpr std::array<std::string_view, 9> SPECIALS{
-  "<|bos|>",
+  "<|eos|>",
 
   // finetune specific tokens
   "<|user_start|>", // user messages
@@ -396,19 +403,26 @@ void init_tokenizer(
   }
 }
 
-std::vector<Token>
-_encode_chunk(const Tokenizer& self, std::string_view chunk) {
-  std::vector<Token> tokens;
-  tokens.reserve(chunk.size());
+/// Appends the tokens of chunk to out. The merges run in place on the tail of
+/// out, so encoding a whole text needs no vector per chunk.
+void _encode_chunk(
+  const Tokenizer& self,
+  std::string_view chunk,
+  std::vector<Token>& out
+) {
+  const size_t start = out.size();
   for (const unsigned char c : chunk) {
-    tokens.push_back(static_cast<Token>(c));
+    out.push_back(static_cast<Token>(c));
   }
 
-  while (tokens.size() >= 2) {
+  // the merges below only ever shrink the tail, so out does not move again and
+  // every index stays relative to start
+  size_t size = out.size() - start;
+  while (size >= 2) {
     uint32_t best_rank = UINT32_MAX;
     Pair best_pair = 0;
-    for (size_t i = 0; i + 1 < tokens.size(); i++) {
-      const auto pair = make_pair(tokens[i], tokens[i + 1]);
+    for (size_t i = 0; i + 1 < size; i++) {
+      const auto pair = make_pair(out[start + i], out[start + i + 1]);
       if (const auto it = self.merge_table.find(pair);
           it != self.merge_table.end() && it->second < best_rank) {
         best_rank = it->second;
@@ -424,28 +438,50 @@ _encode_chunk(const Tokenizer& self, std::string_view chunk) {
     const Token new_token = static_cast<Token>(256 + best_rank);
 
     size_t write_idx = 0;
-    for (size_t read_idx = 0; read_idx < tokens.size();) {
-      if (read_idx + 1 < tokens.size() && tokens[read_idx] == left
-          && tokens[read_idx + 1] == right) {
-        tokens[write_idx] = new_token;
+    for (size_t read_idx = 0; read_idx < size;) {
+      if (read_idx + 1 < size && out[start + read_idx] == left
+          && out[start + read_idx + 1] == right) {
+        out[start + write_idx] = new_token;
         read_idx += 2;
       } else {
-        tokens[write_idx] = tokens[read_idx];
+        out[start + write_idx] = out[start + read_idx];
         read_idx += 1;
       }
       write_idx += 1;
     }
-    tokens.resize(write_idx);
+    size = write_idx;
   }
 
-  return tokens;
+  out.resize(start + size);
+}
+
+/// Encodes text with the specials left as ordinary text, so `<|bos|>` comes
+/// back as the bytes that spell it rather than as its token id. This is the
+/// pretraining path, where the specials are inserted by the caller.
+std::vector<Token>
+encode_no_special(const Tokenizer& self, std::string_view text) {
+  const auto* base = reinterpret_cast<const char8_t*>(text.data());
+
+  std::vector<Token> out;
+  out.reserve(text.size() / 4);
+
+  const std::u8string_view u8_text(base, text.size());
+  for (const auto match : ctre::search_all<SPLIT_PATTERN>(u8_text)) {
+    // utf8_iterator converts back to the byte pointer it is built on, so the
+    // match maps straight onto a view of the original utf-8 bytes
+    const size_t offset = static_cast<size_t>(match.begin() - base);
+    const size_t size = static_cast<size_t>(match.end() - match.begin());
+    _encode_chunk(self, text.substr(offset, size), out);
+  }
+
+  return out;
 }
 
 std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
   const auto* base = reinterpret_cast<const char8_t*>(text.data());
 
   std::vector<Token> out;
-  out.reserve(text.size() / 3 + 8);
+  out.reserve(text.size() / 4);
 
   size_t pos = 0;
   while (true) {
@@ -460,10 +496,7 @@ std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
       // match maps straight onto a view of the original utf-8 bytes
       const size_t offset = static_cast<size_t>(match.begin() - base);
       const size_t size = static_cast<size_t>(match.end() - match.begin());
-      const std::string_view chunk = text.substr(offset, size);
-
-      auto seq = _encode_chunk(self, chunk);
-      out.insert(out.end(), seq.begin(), seq.end());
+      _encode_chunk(self, text.substr(offset, size), out);
     }
 
     if (!special) break;
@@ -484,26 +517,30 @@ std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
   return out;
 }
 
-std::vector<std::vector<Token>> encode_batch(
+void encode_batch(
   const Tokenizer& self,
-  const std::vector<std::string>& batch,
-  int n_threads
+  // the views must outlive the call; nothing is copied out of them
+  std::span<const std::string_view> batch,
+  // out must be the same length as batch
+  std::span<std::vector<Token>> out,
+  int n_threads,
+  bool no_special
 ) {
   if (n_threads < 1)
     throw std::invalid_argument("n_threads must be at least 1");
 
-  if (batch.empty()) throw std::invalid_argument("text must be at least 1");
+  if (batch.empty())
+    throw std::invalid_argument("batch must have at least 1 text");
 
-  if (self.merge_table.empty())
-    throw std::invalid_argument("the tokenizer has no merges");
-
-  std::vector<std::vector<Token>> out(batch.size());
+  // both have the same signature, so the flag is resolved once for the whole
+  // batch rather than once per text
+  const auto encode_one = no_special ? &encode_no_special : &encode;
 
   std::atomic<size_t> next{0};
   const auto run = [&] {
     for (size_t i = next.fetch_add(1); i < batch.size();
          i = next.fetch_add(1)) {
-      out[i] = encode(self, batch[i]);
+      out[i] = encode_one(self, batch[i]);
     }
   };
 
@@ -517,8 +554,6 @@ std::vector<std::vector<Token>> encode_batch(
     // joins as it leaves this scope, which is what makes out safe to read below
     run();
   }
-
-  return out;
 }
 
 std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
@@ -581,7 +616,7 @@ std::vector<std::string> decode_batch(
 using ChunkCount = std::unordered_map<std::u8string, uint64_t>;
 
 [[nodiscard]] std::optional<std::string>
-count_chunks(const std::filesystem::path& path, ChunkCount& out) {
+count_chunks(const fs::path& path, ChunkCount& out) {
   carquet_error_t err = CARQUET_ERROR_INIT;
 
   carquet_reader_options_t opts;
@@ -668,8 +703,6 @@ std::vector<std::pair<Token, Token>> train_from_dataset(
       + std::to_string(first) + ", " + std::to_string(last) + ")"
     );
 
-  namespace fs = std::filesystem;
-
   std::error_code code;
   if (!fs::is_directory(dataset_path, code))
     throw std::invalid_argument(dataset_path + " is not a directory");
@@ -753,6 +786,280 @@ std::vector<std::pair<Token, Token>> train_from_dataset(
   return train_from_chunk_list(std::move(chunks), n_merges);
 }
 
+struct BFDLoader {
+  fs::path dataset_path;
+  size_t buffer_cap;
+  size_t n_batch;
+  size_t max_context_len;
+  /// workers the refill encodes with; the encoding is per doc, so this
+  /// changes the speed of a pass and never its result
+  int n_threads;
+  size_t shard_first = 0;
+  size_t shard_last = 0;
+
+  size_t shard_idx = 0;
+  carquet_reader_t* reader;
+  carquet_batch_reader_t* batch_reader;
+
+  Tokenizer t;
+
+  std::vector<std::vector<Token>> buffer;
+  std::vector<size_t> batch_cap;
+};
+
+fs::path shard_path(const BFDLoader& self, size_t index) {
+  return self.dataset_path / std::format("shard_{:05}.parquet", index);
+}
+
+void close_shard(BFDLoader& self) {
+  carquet_batch_reader_free(self.batch_reader);
+  self.batch_reader = nullptr;
+  carquet_reader_close(self.reader);
+  self.reader = nullptr;
+}
+
+void open_shard(BFDLoader& self) {
+  const auto path = shard_path(self, self.shard_idx);
+  carquet_error_t err = CARQUET_ERROR_INIT;
+
+  carquet_reader_options_t opts;
+  carquet_reader_options_init(&opts);
+  opts.use_mmap = true;
+  opts.verify_checksums = false;
+  opts.num_threads = 1;
+
+  self.reader = carquet_reader_open(path.c_str(), &opts, &err);
+  if (!self.reader)
+    throw std::runtime_error(
+      "could not open " + path.string() + ": " + err.message
+    );
+
+  carquet_batch_reader_config_t cfg;
+  carquet_batch_reader_config_init(&cfg);
+  const char* const columns[] = {"text"};
+  cfg.column_names = columns;
+  cfg.num_column_names = 1;
+  cfg.use_mmap = true;
+  cfg.num_threads = 1;
+  cfg.batch_size = static_cast<int32_t>(self.buffer_cap);
+
+  self.batch_reader = carquet_batch_reader_create(self.reader, &cfg, &err);
+  if (!self.batch_reader) {
+    close_shard(self);
+    throw std::runtime_error(
+      "could not batch read " + path.string() + ": " + err.message
+    );
+  }
+}
+
+void init_bfd_loader(
+  BFDLoader& self,
+  const std::string& dataset_path,
+  const std::vector<std::pair<Token, Token>>& merges,
+  std::pair<size_t, size_t> shard_range,
+  size_t buffer_cap,
+  size_t n_batch,
+  size_t max_context_len,
+  int n_threads
+) {
+  std::error_code code;
+  if (!fs::is_directory(dataset_path, code))
+    throw std::invalid_argument(dataset_path + " is not a directory");
+  self.dataset_path = fs::path(dataset_path);
+
+  if (buffer_cap < 1)
+    throw std::invalid_argument("buffer_cap must be at least 1");
+  self.buffer_cap = buffer_cap;
+
+  if (n_batch < 1) throw std::invalid_argument("n_batch must be at least 1");
+  self.n_batch = n_batch;
+
+  if (max_context_len < 1)
+    throw std::invalid_argument("max_context_len must be at least 1");
+  self.max_context_len = max_context_len;
+
+  if (n_threads < 1)
+    throw std::invalid_argument("n_threads must be at least 1");
+  self.n_threads = n_threads;
+
+  const auto [first, last] = shard_range;
+  if (first >= last)
+    throw std::invalid_argument(
+      "shards must be a non empty [first, last) range, got ["
+      + std::to_string(first) + ", " + std::to_string(last) + ")"
+    );
+  for (size_t i = first; i < last; i++) {
+    const auto shard = shard_path(self, i);
+    if (!fs::is_regular_file(shard, code))
+      throw std::invalid_argument(shard.string() + " is not a file");
+  }
+  self.shard_first = first;
+  self.shard_last = last;
+  self.shard_idx = first;
+
+  self.buffer.reserve(buffer_cap);
+  self.batch_cap.reserve(n_batch);
+  init_tokenizer(self.t, merges);
+
+  open_shard(self);
+}
+
+/// Reads one batch from the shard that is open. Returns false when that shard
+/// has nothing left, which is the caller's cue to flush. Only called when the
+/// buffer is empty, so the buffer never holds two shards at once.
+bool refill(BFDLoader& self) {
+  carquet_row_batch_t* batch = nullptr;
+  if (carquet_batch_reader_next(self.batch_reader, &batch) != CARQUET_OK
+      || !batch)
+    return false;
+
+  const void* data;
+  const uint8_t* nulls;
+  int64_t count;
+  const bool ok =
+    carquet_row_batch_column(batch, 0, &data, &nulls, &count) == CARQUET_OK;
+
+  if (!ok) {
+    const auto path = shard_path(self, self.shard_idx);
+    carquet_row_batch_free(batch);
+    close_shard(self);
+    throw std::runtime_error(
+      "could not read the `text` column of " + path.string()
+    );
+  }
+
+  // the batch owns its bytes until the next read, so the views below are
+  // valid right up to the free, and nothing is copied out of them
+  const auto* rows = static_cast<const carquet_byte_array_t*>(data);
+  std::vector<std::string_view> texts;
+  texts.reserve(static_cast<size_t>(count));
+  for (int64_t i = 0; i < count; i++) {
+    texts.emplace_back(
+      reinterpret_cast<const char*>(rows[i].data),
+      static_cast<size_t>(rows[i].length)
+    );
+  }
+  self.buffer.resize(texts.size());
+  encode_batch(self.t, texts, self.buffer, self.n_threads, true);
+
+  // stable, so docs of equal length keep their dataset order and a pass is
+  // reproducible for a given shard range
+  std::ranges::stable_sort(
+    self.buffer, std::ranges::greater{}, [](const auto& doc) {
+      return doc.size();
+    }
+  );
+
+  carquet_row_batch_free(batch);
+  return true;
+}
+
+Token eos_token(const BFDLoader& self) {
+  // "<|eos|>" is the first special, and the specials sit at the tail of vocab
+  return static_cast<Token>(256 + self.t.merge_table.size());
+}
+
+/// One best fit pass over the buffer, writing whatever it can place straight
+/// into the rows. Documents that fit no row stay in the buffer, compacted to
+/// the front for the next pass; documents that fit no row ever are dropped.
+/// Returns how many were placed.
+size_t
+pack_buffer(BFDLoader& self, Token* input, Token* target, int64_t* doc_starts) {
+  const Token eos = eos_token(self);
+  const size_t row_len = self.max_context_len;
+
+  size_t packed = 0;
+  size_t write_idx = 0;
+  for (size_t read_idx = 0; read_idx < self.buffer.size(); read_idx++) {
+    const size_t doc_len = self.buffer[read_idx].size();
+
+    if (doc_len == 0 || doc_len > row_len) continue;
+
+    // best fit: the row left with the least free space after the doc
+    size_t best = self.n_batch;
+    size_t best_pad = SIZE_MAX;
+    for (size_t i = 0; i < self.n_batch; i++) {
+      const size_t cap = self.batch_cap[i];
+      if (doc_len <= cap && cap - doc_len < best_pad) {
+        best = i;
+        best_pad = cap - doc_len;
+      }
+    }
+
+    if (best == self.n_batch) {
+      // no row has the capacity, keep the doc for the next batch. the move is
+      // skipped when the two pointers agree, which would be a self move
+      if (write_idx != read_idx)
+        self.buffer[write_idx] = std::move(self.buffer[read_idx]);
+      write_idx += 1;
+      continue;
+    }
+
+    const std::vector<Token>& doc = self.buffer[read_idx];
+    const size_t start = row_len - self.batch_cap[best];
+    const size_t at = best * row_len + start;
+    for (size_t i = 0; i < doc_len; i++) {
+      input[at + i] = doc[i];
+      // the doc predicts its own next token, and its end predicts eos
+      target[at + i] = i + 1 < doc_len ? doc[i + 1] : eos;
+      doc_starts[at + i] = static_cast<int64_t>(start);
+    }
+
+    self.batch_cap[best] -= doc_len;
+    packed += 1;
+  }
+
+  self.buffer.resize(write_idx);
+  return packed;
+}
+
+/// Fills one pass of n_batch rows with best fit decreasing packing, refilling
+/// the buffer as it drains. Returns false only when the shard range yields
+/// nothing more to pack, which leaves the tensors as the caller passed them.
+void bfdloader_next(
+  BFDLoader& self,
+  nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> input,
+  nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> target,
+  nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> doc_starts
+) {
+  Token* input_data = input.data();
+  Token* target_data = target.data();
+  int64_t* doc_starts_data = doc_starts.data();
+
+  self.batch_cap.assign(self.n_batch, self.max_context_len);
+
+  size_t packed = 0;
+  while (true) {
+    if (self.buffer.empty() && !refill(self)) {
+      close_shard(self);
+      self.shard_idx = self.shard_idx + 1 == self.shard_last
+                       ? self.shard_first
+                       : self.shard_idx + 1;
+      open_shard(self);
+
+      // the shard is spent, return the batch
+      if (packed > 0) break;
+
+      // nothing to hand back yet, so the empty shard is simply skipped
+      continue;
+    }
+
+    packed += pack_buffer(self, input_data, target_data, doc_starts_data);
+
+    // leftovers mean the rows are as full as best fit can make them
+    if (!self.buffer.empty()) break;
+  }
+
+  for (size_t row = 0; row < self.n_batch; row++) {
+    const size_t pad = self.batch_cap[row];
+    std::fill_n(
+      doc_starts_data + (row + 1) * self.max_context_len - pad,
+      pad,
+      static_cast<int64_t>(self.max_context_len)
+    );
+  }
+}
+
 NB_MODULE(bpe, m) {
   m.attr("SPLIT_PATTERN") = SPLIT_PATTERN_SRC;
 
@@ -800,6 +1107,32 @@ NB_MODULE(bpe, m) {
     )
 
     .def(
+      "encode_batch",
+      // owning strings rather than views: nanobind's string_view caster
+      // borrows the str's utf-8 buffer, and for an argument that is not
+      // already a list it drops the sequence it materialised before the
+      // function runs, which would leave every view dangling
+      [](
+        const Tokenizer& self,
+        const std::vector<std::string>& texts,
+        int n_threads,
+        bool no_special
+      ) {
+        const std::vector<std::string_view> views(texts.begin(), texts.end());
+        std::vector<std::vector<Token>> out(views.size());
+        encode_batch(self, views, out, n_threads, no_special);
+        return out;
+      },
+      "batch"_a,
+      "n_threads"_a = 1,
+      "no_special"_a = false,
+      nb::call_guard<nb::gil_scoped_release>(),
+      "Encode a batch of texts, returning the tokens of each. With "
+      "no_special, text that spells a special token is encoded as ordinary "
+      "bytes rather than as its token id."
+    )
+
+    .def(
       "decode",
       [](const Tokenizer& self, const std::vector<Token>& tokens) {
         std::string raw;
@@ -817,15 +1150,6 @@ NB_MODULE(bpe, m) {
       "Decode a single token sequence. Bytes that are not valid utf-8 are "
       "replaced with U+FFFD as bytes.decode(\"utf-8\", errors=\"replace\") "
       "would."
-    )
-
-    .def(
-      "encode_batch",
-      &encode_batch,
-      "texts"_a,
-      "n_threads"_a = 1,
-      nb::call_guard<nb::gil_scoped_release>(),
-      "Encode a batch of texts, returning the tokens of each."
     )
 
     .def(
@@ -862,5 +1186,66 @@ NB_MODULE(bpe, m) {
       "Decode a batch of token sequences. Bytes that are not valid utf-8 are"
       "replaced with U+FFFD as bytes.decode(\"utf-8\", errors=\"replace\") "
       "would."
+    );
+
+  nb::class_<BFDLoader>(m, "BFDLoader")
+    .def(
+      "__init__",
+      [](
+        BFDLoader* self,
+        const std::string& dataset_path,
+        const std::vector<std::pair<Token, Token>>& merges,
+        std::pair<size_t, size_t> shard_range,
+        size_t buffer_cap,
+        size_t n_batch,
+        size_t max_context_len,
+        int n_threads
+      ) {
+        new (self) BFDLoader();
+        init_bfd_loader(
+          *self,
+          dataset_path,
+          merges,
+          shard_range,
+          buffer_cap,
+          n_batch,
+          max_context_len,
+          n_threads
+        );
+      },
+      "dataset_path"_a,
+      "merges"_a,
+      "shard_range"_a,
+      "buffer_cap"_a,
+      "n_batch"_a,
+      "max_context_len"_a,
+      "n_threads"_a = 1
+    )
+
+    .def(
+      "next",
+      &bfdloader_next,
+      nb::sig(
+        "def next(self, input: torch.Tensor, target: torch.Tensor, doc_start: "
+        "torch.Tensor)"
+      ),
+      nb::call_guard<nb::gil_scoped_release>()
+    )
+
+    .def(
+      "__enter__",
+      [](BFDLoader& self) { return self; },
+      nb::rv_policy::reference
+    )
+
+    .def(
+      "__exit__",
+      [](BFDLoader& self, nb::handle, nb::handle, nb::handle) {
+        close_shard(self);
+      },
+      "exc_type"_a.none(),
+      "exc_val"_a.none(),
+      "exc_tb"_a.none(),
+      "Close the current shard's reader."
     );
 }
