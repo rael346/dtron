@@ -39,9 +39,12 @@ platforms = ["linux-64-cuda"]
 
 [feature.cuda.dependencies]
 pytorch-gpu = ">=2.13.0,<3"
+cuda-cudart-dev = ">=13.3.29,<14"
 
 [feature.cuda.pypi-dependencies]
-nvidia-cutlass-dsl = { version = ">=4.7.0, <5", extras = ["cu13"] }
+flash-attn-4 = { version = ">=4.0.0b28", extras = ["cu13"] }
+nvidia-cutlass-dsl = { version = ">=4.6.2, <5", extras = ["cu13"] }
+quack-kernels = { version = ">=0.6.0, <1", extras = ["cu13"] }
 
 [feature.cuda.tasks]
 
@@ -56,9 +59,22 @@ mlx = ">=0.32.0,<1"
 [feature.test.dependencies]
 pytest = { workspace = true }
 regex = ">=2026.7.19,<2027"
+pyarrow = ">=18.0.0"
+
+[feature.dev.dependencies]
+marimo = "*"
+altair = ">=6.2.2,<7"
+vl-convert-python = ">=2.0.0rc1,<3"
+vegafusion = ">=2.0.3,<3"
+ruff = ">=0.16.5,<0.17"
+basedpyright = ">=1.39.10,<2"
 
 [environments]
 linux-cuda = { features = ["cuda"], solve-group = "prod-group" }
-linux-cuda-dev = { features = ["cuda", "test"], solve-group = "prod-group" }
+linux-cuda-dev = { features = [
+  "cuda",
+  "test",
+  "dev",
+], solve-group = "prod-group" }
 osx-mlx = { features = ["mlx"], solve-group = "prod-group" }
-osx-mlx-dev = { features = ["mlx", "test"], solve-group = "prod-group" }
+osx-mlx-dev = { features = ["mlx", "test", "dev"], solve-group = "prod-group" }

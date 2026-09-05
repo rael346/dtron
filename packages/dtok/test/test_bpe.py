@@ -1,6 +1,11 @@
+import pathlib
+
 import dtok.bpe
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import regex
+import torch
 
 from . import bpe_naive
 
@@ -184,3 +189,152 @@ def test_bpe_decode_replacement():
     prefixes = [tokens[:i] for i in range(1, len(tokens) + 1)]
 
     assert tokenizer.decode_batch(prefixes) == naive_tok.decode_batch(prefixes)
+
+
+# with no merges the tokenizer is byte level: every token id is the byte it
+# stands for, so a doc is exactly as long as its text
+MERGES: list[tuple[int, int]] = []
+
+# fmt: off
+SHARDS = [
+    [
+        "a" * 8, "b" * 6, "c" * 6, "d" * 4,
+        "e" * 3, "f" * 2, "g" * 1, "h" * 2,
+        "i" * 9, "j" * 7, "k" * 3, 
+    ],
+    [
+        "l" * 1, "m" * 6, "n" * 12, "o" * 3, 
+        "p" * 8, "q" * 5, 
+    ],
+    [
+        "r" * 4 , "t" * 7, "u" * 1, "v" * 3, 
+        "w" * 10, "w" * 2, "x" * 9, "y" * 5, 
+        "z" * 6,
+    ],
+]
+# fmt: on
+
+# with no merges the eos is the first id past the bytes
+EOS = 256
+
+BATCHES = [
+    [["a" * 8], ["b" * 6, "f" * 2], ["c" * 6, "h" * 2], ["d" * 4, "e" * 3, "g"]],
+    [["j" * 7], ["k" * 3], [], []],
+    [["m" * 6, "l"], ["o" * 3, "q" * 5], ["p" * 8], []],
+    [["t" * 7, "u"], ["r" * 4, "v" * 3], ["y" * 5, "w" * 2], ["z" * 6]],
+]
+
+
+@pytest.fixture(scope="session")
+def write_shards(tmp_path_factory: pytest.TempPathFactory):
+    temp_dir = tmp_path_factory.mktemp("dataset")
+
+    for i, docs in enumerate(SHARDS):
+        pq.write_table(pa.table({"text": docs}), temp_dir / f"shard_{i:05}.parquet")
+
+    return temp_dir
+
+
+def expected_batch(
+    rows: list[list[str]], T: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The tensors a batch whose rows hold those docs, in that order, must
+    have. Every doc predicts its own next token and then the eos. The padding
+    of input and target is filler the test never reads: the loader writes only
+    where a doc lands, so those cells keep whatever the caller passed in."""
+    input: list[list[int]] = []
+    target: list[list[int]] = []
+    doc_starts: list[list[int]] = []
+    for docs in rows:
+        row_input: list[int] = []
+        row_target: list[int] = []
+        row_starts: list[int] = []
+        for doc in docs:
+            start = len(row_input)
+            for i, char in enumerate(doc):
+                row_input.append(ord(char))
+                row_target.append(ord(doc[i + 1]) if i + 1 < len(doc) else EOS)
+                row_starts.append(start)
+
+        pad = T - len(row_input)
+        input.append(row_input + [0] * pad)
+        target.append(row_target + [0] * pad)
+        # the tail no doc reached is marked with the row length itself
+        doc_starts.append(row_starts + [T] * pad)
+
+    return (
+        torch.tensor(input, dtype=torch.int32),
+        torch.tensor(target, dtype=torch.int32),
+        torch.tensor(doc_starts, dtype=torch.int64),
+    )
+
+
+def test_bfdloader_batch(write_shards: pathlib.Path):
+    B, T = len(BATCHES), 8
+    loader = dtok.bpe.BFDLoader(
+        dataset_path=str(write_shards),
+        merges=MERGES,
+        shard_range=(0, len(SHARDS)),
+        buffer_cap=4,
+        n_batch=B,
+        max_context_len=T,
+    )
+
+    input = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    target = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+
+    with loader:
+        # two epochs
+        for i in range(len(BATCHES) * 2):
+            _ = loader.next(input, target, doc_starts)
+
+            exp_input, exp_target, exp_starts = expected_batch(BATCHES[i % B], T)
+            torch.testing.assert_close(doc_starts, exp_starts)
+
+            packed = doc_starts != T
+            torch.testing.assert_close(input[packed], exp_input[packed])
+            torch.testing.assert_close(target[packed], exp_target[packed])
+
+
+@pytest.mark.parametrize("n_batch_stop", [1, 2, 3])
+def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
+    B, T = len(BATCHES), 8
+    input = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    target = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+
+    loader = dtok.bpe.BFDLoader(
+        dataset_path=str(write_shards),
+        merges=MERGES,
+        shard_range=(0, len(SHARDS)),
+        buffer_cap=4,
+        n_batch=B,
+        max_context_len=T,
+    )
+
+    state: tuple[int, int, list[int]] = (0, 0, [])
+    with loader:
+        for _ in range(n_batch_stop):
+            state = loader.next(input, target, doc_starts)
+
+    resume_loader = dtok.bpe.BFDLoader(
+        dataset_path=str(write_shards),
+        merges=MERGES,
+        shard_range=(0, len(SHARDS)),
+        buffer_cap=4,
+        n_batch=B,
+        max_context_len=T,
+        state=state,
+    )
+
+    with resume_loader:
+        for i in range(n_batch_stop, len(BATCHES)):
+            _ = resume_loader.next(input, target, doc_starts)
+
+            exp_input, exp_target, exp_starts = expected_batch(BATCHES[i], T)
+            torch.testing.assert_close(doc_starts, exp_starts)
+
+            packed = doc_starts != T
+            torch.testing.assert_close(input[packed], exp_input[packed])
+            torch.testing.assert_close(target[packed], exp_target[packed])
