@@ -208,8 +208,7 @@ SHARDS = [
     ],
     [
         "r" * 4 , "t" * 7, "u" * 1, "v" * 3, 
-        "w" * 10, "w" * 2, "x" * 9, "y" * 5, 
-        "z" * 6,
+        "w" * 10,  "x" * 9, "y" * 5, "z" * 6,
     ],
 ]
 # fmt: on
@@ -221,7 +220,18 @@ BATCHES = [
     [["a" * 8], ["b" * 6, "f" * 2], ["c" * 6, "h" * 2], ["d" * 4, "e" * 3, "g"]],
     [["j" * 7], ["k" * 3], [], []],
     [["m" * 6, "l"], ["o" * 3, "q" * 5], ["p" * 8], []],
-    [["t" * 7, "u"], ["r" * 4, "v" * 3], ["y" * 5, "w" * 2], ["z" * 6]],
+    [["t" * 7, "u"], ["r" * 4, "v" * 3], ["z" * 6], ["y" * 5]],
+]
+
+# the same shards read with max_doc, where a doc longer than T is cut off at
+# T + 1 tokens and takes a whole row instead of being dropped. those rows push
+# the rest of the packing along, so a pass is one batch longer than above
+BATCHES_MAX_DOC = [
+    [["a" * 8], ["b" * 6, "f" * 2], ["c" * 6, "h" * 2], ["d" * 4, "e" * 3, "g"]],
+    [["i" * 9], ["j" * 7], ["k" * 3], []],
+    [["n" * 12], ["m" * 6, "l"], ["o" * 3, "q" * 5], ["p" * 8]],
+    [["t" * 7, "u"], ["r" * 4, "v" * 3], ["w" * 10], ["x" * 9]],
+    [["z" * 6], ["y" * 5], [], []],
 ]
 
 
@@ -238,10 +248,8 @@ def write_shards(tmp_path_factory: pytest.TempPathFactory):
 def expected_batch(
     rows: list[list[str]], T: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The tensors a batch whose rows hold those docs, in that order, must
-    have. Every doc predicts its own next token and then the eos. The padding
-    of input and target is filler the test never reads: the loader writes only
-    where a doc lands, so those cells keep whatever the caller passed in."""
+    vocab_size = 256 + len(MERGES) + len(dtok.bpe.SPECIALS)
+
     input: list[list[int]] = []
     target: list[list[int]] = []
     doc_starts: list[list[int]] = []
@@ -250,6 +258,14 @@ def expected_batch(
         row_target: list[int] = []
         row_starts: list[int] = []
         for doc in docs:
+            # a doc the loader cut off fills the row by itself: its T + 1'th
+            # token is only the last target, so no eos is appended
+            if len(doc) > T:
+                row_input = [ord(char) for char in doc[:T]]
+                row_target = [ord(char) for char in doc[1 : T + 1]]
+                row_starts = [0] * T
+                continue
+
             start = len(row_input)
             for i, char in enumerate(doc):
                 row_input.append(ord(char))
@@ -257,14 +273,14 @@ def expected_batch(
                 row_starts.append(start)
 
         pad = T - len(row_input)
-        input.append(row_input + [0] * pad)
-        target.append(row_target + [0] * pad)
+        input.append(row_input + [vocab_size] * pad)
+        target.append(row_target + [vocab_size] * pad)
         # the tail no doc reached is marked with the row length itself
         doc_starts.append(row_starts + [T] * pad)
 
     return (
         torch.tensor(input, dtype=torch.int32),
-        torch.tensor(target, dtype=torch.int32),
+        torch.tensor(target, dtype=torch.int64),
         torch.tensor(doc_starts, dtype=torch.int64),
     )
 
@@ -273,7 +289,7 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
     B, T = len(BATCHES), 8
     loader = dtok.bpe.BFDLoader(
         dataset_path=str(write_shards),
-        merges=MERGES,
+        tokenizer=dtok.bpe.Tokenizer(MERGES),
         shard_range=(0, len(SHARDS)),
         buffer_cap=4,
         n_batch=B,
@@ -281,46 +297,106 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
     )
 
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
-    target = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
     doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
-    with loader:
-        # two epochs
-        for i in range(len(BATCHES) * 2):
-            _ = loader.next(input, target, doc_starts)
+    # two epochs
+    for i in range(len(BATCHES) * 2):
+        _ = loader.next(input, target, doc_starts)
 
-            exp_input, exp_target, exp_starts = expected_batch(BATCHES[i % B], T)
-            torch.testing.assert_close(doc_starts, exp_starts)
+        exp_input, exp_target, exp_starts = expected_batch(BATCHES[i % B], T)
+        torch.testing.assert_close(doc_starts, exp_starts)
+        torch.testing.assert_close(input, exp_input)
+        torch.testing.assert_close(target, exp_target)
 
-            packed = doc_starts != T
-            torch.testing.assert_close(input[packed], exp_input[packed])
-            torch.testing.assert_close(target[packed], exp_target[packed])
+
+def test_bfdloader_max_doc(write_shards: pathlib.Path):
+    B, T = 4, 8
+    loader = dtok.bpe.BFDLoader(
+        dataset_path=str(write_shards),
+        tokenizer=dtok.bpe.Tokenizer(MERGES),
+        shard_range=(0, len(SHARDS)),
+        buffer_cap=4,
+        n_batch=B,
+        max_context_len=T,
+        max_doc=True,
+    )
+
+    input = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
+    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+
+    # two epochs
+    for i in range(len(BATCHES_MAX_DOC) * 2):
+        _ = loader.next(input, target, doc_starts)
+
+        exp_input, exp_target, exp_starts = expected_batch(
+            BATCHES_MAX_DOC[i % len(BATCHES_MAX_DOC)], T
+        )
+        torch.testing.assert_close(doc_starts, exp_starts)
+        torch.testing.assert_close(input, exp_input)
+        torch.testing.assert_close(target, exp_target)
+
+
+@pytest.mark.parametrize("n_batch_stop", [1, 2, 3, 4])
+def test_bfdloader_max_doc_resume(write_shards: pathlib.Path, n_batch_stop: int):
+    B, T = 4, 8
+    input = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
+    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+
+    def build(state: tuple[int, int, int, list[int]] | None):
+        return dtok.bpe.BFDLoader(
+            dataset_path=str(write_shards),
+            tokenizer=dtok.bpe.Tokenizer(MERGES),
+            shard_range=(0, len(SHARDS)),
+            buffer_cap=4,
+            n_batch=B,
+            max_context_len=T,
+            max_doc=True,
+            state=state,
+        )
+
+    # stopping after the first batch leaves a cut off doc in the buffer, so the
+    # rebuild has to cut it off again to give the same batch back
+    loader = build(None)
+    state: tuple[int, int, int, list[int]] = (0, 0, 0, [])
+    for _ in range(n_batch_stop):
+        state = loader.next(input, target, doc_starts)
+
+    resume_loader = build(state)
+    for i in range(n_batch_stop, len(BATCHES_MAX_DOC)):
+        _ = resume_loader.next(input, target, doc_starts)
+
+        exp_input, exp_target, exp_starts = expected_batch(BATCHES_MAX_DOC[i], T)
+        torch.testing.assert_close(doc_starts, exp_starts)
+        torch.testing.assert_close(input, exp_input)
+        torch.testing.assert_close(target, exp_target)
 
 
 @pytest.mark.parametrize("n_batch_stop", [1, 2, 3])
 def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
     B, T = len(BATCHES), 8
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
-    target = torch.empty(B, T, dtype=torch.int32, device="cpu")
+    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
     doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
     loader = dtok.bpe.BFDLoader(
         dataset_path=str(write_shards),
-        merges=MERGES,
+        tokenizer=dtok.bpe.Tokenizer(MERGES),
         shard_range=(0, len(SHARDS)),
         buffer_cap=4,
         n_batch=B,
         max_context_len=T,
     )
 
-    state: tuple[int, int, list[int]] = (0, 0, [])
-    with loader:
-        for _ in range(n_batch_stop):
-            state = loader.next(input, target, doc_starts)
+    state: tuple[int, int, int, list[int]] = (0, 0, 0, [])
+    for _ in range(n_batch_stop):
+        state = loader.next(input, target, doc_starts)
 
     resume_loader = dtok.bpe.BFDLoader(
         dataset_path=str(write_shards),
-        merges=MERGES,
+        tokenizer=dtok.bpe.Tokenizer(MERGES),
         shard_range=(0, len(SHARDS)),
         buffer_cap=4,
         n_batch=B,
@@ -328,13 +404,10 @@ def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
         state=state,
     )
 
-    with resume_loader:
-        for i in range(n_batch_stop, len(BATCHES)):
-            _ = resume_loader.next(input, target, doc_starts)
+    for i in range(n_batch_stop, len(BATCHES)):
+        _ = resume_loader.next(input, target, doc_starts)
 
-            exp_input, exp_target, exp_starts = expected_batch(BATCHES[i], T)
-            torch.testing.assert_close(doc_starts, exp_starts)
-
-            packed = doc_starts != T
-            torch.testing.assert_close(input[packed], exp_input[packed])
-            torch.testing.assert_close(target[packed], exp_target[packed])
+        exp_input, exp_target, exp_starts = expected_batch(BATCHES[i], T)
+        torch.testing.assert_close(doc_starts, exp_starts)
+        torch.testing.assert_close(input, exp_input)
+        torch.testing.assert_close(target, exp_target)

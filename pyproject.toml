@@ -12,3 +12,13 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 consider_namespace_packages = true
+
+[tool.basedpyright]
+typeCheckingMode = "recommended"
+reportUnknownArgumentType = false
+reportExplicitAny = false
+reportAny = false
+reportUnusedCallResult = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownParameterType = false
