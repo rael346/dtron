@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -397,12 +396,23 @@ struct Tokenizer {
   /// token id -> its bytes: the 256 single bytes, one entry per merge, then
   /// the special tokens
   std::vector<std::string> vocab;
+  int n_threads = 1;
 };
 
-void init_tokenizer(
-  Tokenizer& self,
-  const std::vector<std::pair<Token, Token>>& merges
+/// Builds a tokenizer from a well-formed merge list, as the only owner of it.
+/// n_threads is validated before the object exists, so a bad one leaves
+/// nothing half built behind, as make_bfdloader does.
+std::unique_ptr<Tokenizer> make_tokenizer(
+  const std::vector<std::pair<Token, Token>>& merges,
+  int n_threads
 ) {
+  if (n_threads < 1)
+    throw std::invalid_argument("n_threads must be at least 1");
+
+  auto owned = std::make_unique<Tokenizer>();
+  Tokenizer& self = *owned;
+  self.n_threads = n_threads;
+
   self.merge_table.reserve(merges.size() * 2);
   for (uint32_t i = 0; i < merges.size(); i++) {
     self.merge_table.emplace(make_pair(merges[i].first, merges[i].second), i);
@@ -423,6 +433,8 @@ void init_tokenizer(
   for (const auto special : SPECIALS) {
     self.vocab.emplace_back(special);
   }
+
+  return owned;
 }
 
 /// Appends the tokens of chunk to out. The merges run in place on the tail of
@@ -539,45 +551,39 @@ std::vector<Token> encode(const Tokenizer& self, std::string_view text) {
   return out;
 }
 
-/// Encodes batch in parallel, writing each result into the vector out hands
-/// back for that index. The indirection is what lets a caller encode straight
-/// into a field of its own element type rather than through a vector of its
-/// own.
-void encode_batch_(
+std::vector<std::vector<Token>> encode_batch(
   const Tokenizer& self,
-  // the views must outlive the call; nothing is copied out of them
-  std::span<const std::string_view> batch,
-  // out(i) must return the vector text i belongs in, for every i in batch.
-  const std::function<std::vector<Token>&(size_t)>& out,
-  int n_threads,
+  const std::vector<std::string_view>& batch,
   bool no_special
 ) {
-  if (n_threads < 1)
-    throw std::invalid_argument("n_threads must be at least 1");
-
   if (batch.empty())
     throw std::invalid_argument("batch must have at least 1 text");
 
   const auto encode_one = no_special ? &encode_no_special : &encode;
 
+  // sized up front, so every worker writes its own element and nothing resizes
+  std::vector<std::vector<Token>> out(batch.size());
+
   std::atomic<size_t> next{0};
   const auto run = [&] {
     for (size_t i = next.fetch_add(1); i < batch.size();
          i = next.fetch_add(1)) {
-      out(i) = encode_one(self, batch[i]);
+      out[i] = encode_one(self, batch[i]);
     }
   };
 
   {
     std::vector<std::jthread> pool;
-    pool.reserve(n_threads - 1);
-    for (int i = 1; i < n_threads; i++) {
+    pool.reserve(self.n_threads - 1);
+    for (int i = 1; i < self.n_threads; i++) {
       pool.emplace_back(run);
     }
     // the caller is the last worker, so n_threads is honoured exactly. pool
-    // joins as it leaves this scope, which is what makes out safe to read below
+    // joins as it leaves this scope, which is what makes out safe to return
     run();
   }
+
+  return out;
 }
 
 /// Encodes text into out, stopping as soon as out is full, and returns how many
@@ -614,44 +620,6 @@ size_t encode_capped(
   return written;
 }
 
-/// The refill's encode: text i goes straight into the span out hands back for
-/// it and is cut off at that span's end, so a document far too long to be
-/// packed costs only the tokens the loader can use. set_size reports how many
-/// tokens that was.
-void encode_batch_capped_(
-  const Tokenizer& self,
-  // the views must outlive the call; nothing is copied out of them
-  std::span<const std::string_view> batch,
-  const std::function<std::span<Token>(size_t)>& out,
-  const std::function<void(size_t, size_t)>& set_size,
-  int n_threads
-) {
-  if (n_threads < 1)
-    throw std::invalid_argument("n_threads must be at least 1");
-
-  if (batch.empty())
-    throw std::invalid_argument("batch must have at least 1 text");
-
-  std::atomic<size_t> next{0};
-  const auto run = [&] {
-    std::vector<Token> scratch;
-    for (size_t i = next.fetch_add(1); i < batch.size();
-         i = next.fetch_add(1)) {
-      set_size(i, encode_capped(self, batch[i], out(i), scratch));
-    }
-  };
-
-  {
-    // the caller is the last worker, as in encode_batch_ above
-    std::vector<std::jthread> pool;
-    pool.reserve(n_threads - 1);
-    for (int i = 1; i < n_threads; i++) {
-      pool.emplace_back(run);
-    }
-    run();
-  }
-}
-
 std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
   std::string raw;
   raw.reserve(tokens.size() * 4);
@@ -666,12 +634,8 @@ std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
 /// conversion.
 std::vector<std::string> decode_batch(
   const Tokenizer& self,
-  const std::vector<std::vector<Token>>& batch,
-  int n_threads
+  const std::vector<std::vector<Token>>& batch
 ) {
-  if (n_threads < 1)
-    throw std::invalid_argument("n_threads must be at least 1");
-
   if (batch.empty()) throw std::invalid_argument("tokens must be at least 1");
 
   std::vector<std::string> out(batch.size());
@@ -692,8 +656,8 @@ std::vector<std::string> decode_batch(
 
   {
     std::vector<std::jthread> pool;
-    pool.reserve(n_threads - 1);
-    for (int i = 1; i < n_threads; i++) {
+    pool.reserve(self.n_threads - 1);
+    for (int i = 1; i < self.n_threads; i++) {
       pool.emplace_back(run);
     }
     run();
@@ -807,9 +771,6 @@ std::vector<std::pair<Token, Token>> train_from_dataset(
   size_t n_merges,
   int n_threads
 ) {
-  if (n_threads < 1)
-    throw std::invalid_argument("n_threads must be at least 1");
-
   const auto [first, last] = shard_range;
   if (first >= last)
     throw std::invalid_argument(
@@ -900,7 +861,7 @@ std::vector<std::pair<Token, Token>> train_from_dataset(
   return train_from_chunk_list(std::move(chunks), n_merges);
 }
 
-typedef struct doc {
+struct Doc {
   /// The row within the shard that the Doc came from
   /// for loader's resume state
   size_t row_idx;
@@ -914,8 +875,8 @@ typedef struct doc {
   size_t arena_idx;
 
   /// [0, max_context_len + 1]
-  size_t doc_size;
-} Doc;
+  size_t size;
+};
 
 /// (epoch, shard_idx, group_idx, row indices of the buffered docs)
 using ResumeState = std::tuple<size_t, size_t, size_t, std::vector<size_t>>;
@@ -927,8 +888,7 @@ struct BFDLoader {
   size_t max_context_len;
   /// whether a document cut off at max_context_len + 1 tokens is packed as a
   /// whole row of its own rather than dropped
-  bool max_doc = false;
-  int n_threads;
+  bool max_doc;
   size_t shard_first;
   size_t shard_last;
   const Tokenizer& t;
@@ -941,21 +901,60 @@ struct BFDLoader {
   std::vector<Token> tokens;
   std::vector<Doc> buffer;
 
+  /// how many slots of buffer hold a document that has not been packed or
+  /// dropped yet. encode_batch_capped sets it for a freshly filled buffer and
+  /// pack_batch counts it back down, so emptiness is a read rather than a scan
+  size_t buffer_live_size;
+
   /// the remaining capacity for each batch
   std::vector<size_t> batch_cap;
+
+  /// the buffer state in row_idx
+  /// to be returned for ResumeState
+  std::vector<size_t> buffer_rows;
 
   ReaderPtr reader;
   BatchReaderPtr batch_reader;
 };
 
-/// The buffer keeps all of its slots for the whole run, so emptiness is about
-/// live documents: a zero doc_size marks a slot whose document was packed,
-/// dropped, or never filled.
-bool buffer_empty(const BFDLoader& self) {
-  for (const auto& doc : self.buffer) {
-    if (doc.doc_size > 0) return false;
+/// The refill's encode: doc i's tokens go straight into the slice of the arena
+/// that doc owns and are cut off at max_context_len + 1, so a document far too
+/// long to be packed costs only the tokens the loader can use. Each worker
+/// writes the doc and the arena range it owns and nothing else, so no two
+/// threads overlap. Slots past the batch are left as they are.
+void encode_batch_capped(
+  BFDLoader& self,
+  std::span<const std::string_view> batch
+) {
+  const size_t size = std::min(batch.size(), self.buffer.size());
+
+  // every slot outside the batch was zeroed by the caller and the dataset has
+  // no empty rows, so the slots filled here are all the live documents there
+  // are. an empty text would encode to nothing and break that
+  self.buffer_live_size = size;
+
+  std::atomic<size_t> next{0};
+  const auto run = [&] {
+    std::vector<Token> scratch;
+    for (size_t i = next.fetch_add(1); i < size; i = next.fetch_add(1)) {
+      Doc& doc = self.buffer[i];
+      doc.size = encode_capped(
+        self.t,
+        batch[i],
+        std::span(self.tokens).subspan(doc.arena_idx, self.max_context_len + 1),
+        scratch
+      );
+    }
+  };
+
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(self.t.n_threads - 1);
+    for (int i = 1; i < self.t.n_threads; i++) {
+      pool.emplace_back(run);
+    }
+    run();
   }
-  return true;
 }
 
 fs::path shard_path(const BFDLoader& self, size_t index) {
@@ -981,10 +980,9 @@ void open_shard(BFDLoader& self) {
   opts.num_threads = 1;
 
   self.reader.reset(carquet_reader_open(path.c_str(), &opts, &err));
-  if (!self.reader)
-    throw std::runtime_error(
-      "could not open " + path.string() + ": " + err.message
-    );
+  assert(
+    !self.reader && std::format("could not open {}: {}", path, err.message)
+  );
 
   carquet_batch_reader_config_t cfg;
   carquet_batch_reader_config_init(&cfg);
@@ -998,30 +996,14 @@ void open_shard(BFDLoader& self) {
   self.batch_reader.reset(
     carquet_batch_reader_create(self.reader.get(), &cfg, &err)
   );
-  if (!self.batch_reader)
-    throw std::runtime_error(
-      "could not batch read " + path.string() + ": " + err.message
-    );
+  assert(
+    !self.batch_reader
+    && std::format("could not open {}: {}", path, err.message)
+  );
 }
 
-/// The `text` column of batch, whose bytes the batch owns until it is freed.
-const carquet_byte_array_t*
-text_column(const BFDLoader& self, const RowBatchPtr& batch, int64_t& count) {
-  const void* data;
-  const uint8_t* nulls;
-  if (carquet_row_batch_column(batch.get(), 0, &data, &nulls, &count)
-      != CARQUET_OK) {
-    const auto path = shard_path(self, self.shard_idx);
-    throw std::runtime_error(
-      "could not read the `text` column of " + path.string()
-    );
-  }
-  return static_cast<const carquet_byte_array_t*>(data);
-}
-
-std::optional<std::string>
-rebuild_buffer(BFDLoader& self, const std::vector<size_t>& rows) {
-  if (rows.empty()) return std::nullopt;
+void rebuild_buffer(BFDLoader& self, const std::vector<size_t>& rows) {
+  if (rows.empty()) return;
 
   // group -> the row's offset inside that group.
   std::unordered_map<size_t, std::vector<size_t>> wanted;
@@ -1039,11 +1021,13 @@ rebuild_buffer(BFDLoader& self, const std::vector<size_t>& rows) {
     carquet_row_batch_t* next = nullptr;
     auto status = carquet_batch_reader_next(self.batch_reader.get(), &next);
     if (status == CARQUET_ERROR_END_OF_DATA)
-      return std::format(
-        "shard {} has fewer than {} groups of {} rows",
-        self.shard_idx,
-        self.group_idx,
-        self.buffer_cap
+      throw std::invalid_argument(
+        std::format(
+          "shard {} has fewer than {} groups of {} rows",
+          self.shard_idx,
+          self.group_idx,
+          self.buffer_cap
+        )
       );
 
     const RowBatchPtr batch(next);
@@ -1051,8 +1035,18 @@ rebuild_buffer(BFDLoader& self, const std::vector<size_t>& rows) {
     const auto it = wanted.find(group);
     if (it == wanted.end()) continue;
 
+    // the batch owns the bytes its columns point at until it is freed
+    const void* data;
+    const uint8_t* nulls;
     int64_t count;
-    const auto* batch_rows = text_column(self, batch, count);
+    status = carquet_row_batch_column(batch.get(), 0, &data, &nulls, &count);
+    if (status == CARQUET_ERROR_INVALID_ARGUMENT)
+      throw std::runtime_error(
+        "could not read the `text` column of "
+        + shard_path(self, self.shard_idx).string()
+      );
+
+    const auto* batch_rows = static_cast<const carquet_byte_array_t*>(data);
     for (const size_t offset : it->second) {
       texts.emplace(
         group * self.buffer_cap + offset,
@@ -1075,27 +1069,12 @@ rebuild_buffer(BFDLoader& self, const std::vector<size_t>& rows) {
   // resort here; the zeroed tail is skipped by pack_batch
   for (auto [i, doc] : std::views::enumerate(self.buffer)) {
     doc.row_idx = i < rows.size() ? rows[i] : 0;
-    doc.doc_size = 0;
+    doc.size = 0;
   }
 
-  const size_t stride = self.max_context_len + 1;
-  encode_batch_capped_(
-    self.t,
-    views,
-    [&self, stride](size_t i) -> std::span<Token> {
-      return {self.tokens.data() + self.buffer[i].arena_idx, stride};
-    },
-    [&self](size_t i, size_t size) { self.buffer[i].doc_size = size; },
-    self.n_threads
-  );
-
-  return std::nullopt;
+  encode_batch_capped(self, views);
 }
 
-/// Builds a loader over a shard range, returning it as the only owner of its
-/// carquet handles: the shard is closed when the loader is freed. Every
-/// argument is validated before the object exists, so a bad one leaves nothing
-/// half built behind.
 std::unique_ptr<BFDLoader> make_bfdloader(
   const std::string& dataset_path,
   const Tokenizer& tokenizer,
@@ -1104,7 +1083,6 @@ std::unique_ptr<BFDLoader> make_bfdloader(
   size_t n_batch,
   size_t max_context_len,
   bool max_doc,
-  int n_threads,
   const std::optional<ResumeState>& state
 ) {
   std::error_code code;
@@ -1118,9 +1096,6 @@ std::unique_ptr<BFDLoader> make_bfdloader(
 
   if (max_context_len < 1)
     throw std::invalid_argument("max_context_len must be at least 1");
-
-  if (n_threads < 1)
-    throw std::invalid_argument("n_threads must be at least 1");
 
   const auto [first, last] = shard_range;
   if (first >= last)
@@ -1153,7 +1128,6 @@ std::unique_ptr<BFDLoader> make_bfdloader(
     .n_batch = n_batch,
     .max_context_len = max_context_len,
     .max_doc = max_doc,
-    .n_threads = n_threads,
     .shard_first = first,
     .shard_last = last,
     .t = tokenizer,
@@ -1162,15 +1136,18 @@ std::unique_ptr<BFDLoader> make_bfdloader(
     .group_idx = state ? std::get<2>(*state) : 0,
     .tokens = std::vector<Token>(buffer_cap * stride),
     .buffer = std::vector<Doc>(buffer_cap),
+    .buffer_live_size = 0,
   });
 
   for (auto [i, doc] : std::views::enumerate(self->buffer)) {
     doc.row_idx = 0;
     doc.arena_idx = i * stride;
-    doc.doc_size = 0;
+    doc.size = 0;
   }
 
   self->batch_cap.reserve(n_batch);
+  self->buffer_rows.reserve(buffer_cap);
+
   open_shard(*self);
   if (state) rebuild_buffer(*self, std::get<3>(*state));
 
@@ -1183,12 +1160,21 @@ std::unique_ptr<BFDLoader> make_bfdloader(
 bool refill(BFDLoader& self) {
   carquet_row_batch_t* next = nullptr;
   auto status = carquet_batch_reader_next(self.batch_reader.get(), &next);
-  if (status != CARQUET_OK || !next) return false;
+  if (status == CARQUET_ERROR_END_OF_DATA) return false;
 
   const RowBatchPtr batch(next);
 
+  // the batch owns the bytes its columns point at until it is freed
+  const void* data;
+  const uint8_t* nulls;
   int64_t count;
-  const auto* rows = text_column(self, batch, count);
+  status = carquet_row_batch_column(batch.get(), 0, &data, &nulls, &count);
+  assert(
+    status == CARQUET_ERROR_INVALID_ARGUMENT
+    && std::format("could not read the `text` column of {}", self.shard_idx)
+  );
+
+  const auto* rows = static_cast<const carquet_byte_array_t*>(data);
 
   // the batch owns its bytes until it goes out of scope below, so the views
   // here stay valid through the encode, and nothing is copied out of them
@@ -1207,28 +1193,17 @@ bool refill(BFDLoader& self) {
   const size_t first_row = self.group_idx * self.buffer_cap;
   for (size_t i = 0; i < self.buffer.size(); i++) {
     self.buffer[i].row_idx = i < texts.size() ? first_row + i : 0;
-    self.buffer[i].doc_size = 0;
+    self.buffer[i].size = 0;
   }
 
-  const size_t stride = self.max_context_len + 1;
-  encode_batch_capped_(
-    self.t,
-    texts,
-    [&self, stride](size_t i) -> std::span<Token> {
-      return {self.tokens.data() + self.buffer[i].arena_idx, stride};
-    },
-    [&self](size_t i, size_t size) { self.buffer[i].doc_size = size; },
-    self.n_threads
-  );
+  encode_batch_capped(self, texts);
   self.group_idx += 1;
 
   // stable, so docs of equal length keep their dataset order and a pass is
   // reproducible for a given shard range. the slots that were not filled hold
   // a zero size and land at the tail
   std::ranges::stable_sort(
-    self.buffer, std::ranges::greater{}, [](const Doc& doc) {
-      return doc.doc_size;
-    }
+    self.buffer, std::ranges::greater{}, [](const Doc& doc) { return doc.size; }
   );
   return true;
 }
@@ -1248,16 +1223,17 @@ size_t pack_batch(
 
   size_t packed = 0;
   for (Doc& doc : self.buffer) {
-    if (doc.doc_size == 0) continue;
+    if (doc.size == 0) continue;
 
     const Token* tokens = self.tokens.data() + doc.arena_idx;
 
     // a document the encode cut off at row_len + 1 tokens: it can only fill a
     // whole row of its own, the last token being nothing but the final target
-    if (doc.doc_size > row_len) {
+    if (doc.size > row_len) {
       if (!self.max_doc) {
         doc.row_idx = 0;
-        doc.doc_size = 0;
+        doc.size = 0;
+        self.buffer_live_size -= 1;
         continue;
       }
 
@@ -1284,7 +1260,8 @@ size_t pack_batch(
       self.batch_cap[best] = 0;
       packed += 1;
       doc.row_idx = 0;
-      doc.doc_size = 0;
+      doc.size = 0;
+      self.buffer_live_size -= 1;
       continue;
     }
 
@@ -1293,9 +1270,9 @@ size_t pack_batch(
     size_t best_pad = SIZE_MAX;
     for (size_t i = 0; i < self.n_batch; i++) {
       const size_t cap = self.batch_cap[i];
-      if (doc.doc_size <= cap && cap - doc.doc_size < best_pad) {
+      if (doc.size <= cap && cap - doc.size < best_pad) {
         best = i;
-        best_pad = cap - doc.doc_size;
+        best_pad = cap - doc.size;
       }
     }
 
@@ -1304,17 +1281,18 @@ size_t pack_batch(
 
     const size_t start = row_len - self.batch_cap[best];
     const size_t at = best * row_len + start;
-    for (size_t i = 0; i < doc.doc_size; i++) {
+    for (size_t i = 0; i < doc.size; i++) {
       input[at + i] = tokens[i];
       // the doc predicts its own next token, and its end predicts eos
-      target[at + i] = i + 1 < doc.doc_size ? tokens[i + 1] : eos;
+      target[at + i] = i + 1 < doc.size ? tokens[i + 1] : eos;
       doc_starts[at + i] = static_cast<int64_t>(start);
     }
 
-    self.batch_cap[best] -= doc.doc_size;
+    self.batch_cap[best] -= doc.size;
     packed += 1;
     doc.row_idx = 0;
-    doc.doc_size = 0;
+    doc.size = 0;
+    self.buffer_live_size -= 1;
   }
 
   return packed;
@@ -1326,8 +1304,6 @@ size_t pack_batch(
 ResumeState bfdloader_next(
   BFDLoader& self,
   nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> input,
-  // int64 so it can be handed straight to cross entropy, which only takes
-  // long class indices
   nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> target,
   nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> doc_starts
 ) {
@@ -1339,9 +1315,10 @@ ResumeState bfdloader_next(
 
   size_t packed = 0;
   while (true) {
-    if (buffer_empty(self) && !refill(self)) {
+    // if the buffer is empty and the shard is spent
+    if (self.buffer_live_size == 0 && !refill(self)) {
+      // if end of the shard range, loop back to the first shard
       if (self.shard_idx + 1 == self.shard_last) {
-        // back at the first shard, so the range has been read end to end once
         self.shard_idx = self.shard_first;
         self.epoch += 1;
       } else {
@@ -1360,7 +1337,7 @@ ResumeState bfdloader_next(
     packed += pack_batch(self, input_data, target_data, doc_starts_data);
 
     // leftovers mean the rows are as full as best fit can make them
-    if (!buffer_empty(self)) break;
+    if (self.buffer_live_size != 0) break;
   }
 
   for (size_t row = 0; row < self.n_batch; row++) {
@@ -1385,12 +1362,11 @@ ResumeState bfdloader_next(
     );
   }
 
-  std::vector<size_t> rows;
-  rows.reserve(self.buffer_cap);
+  self.buffer_rows.clear();
   for (const auto& doc : self.buffer) {
-    if (doc.doc_size > 0) rows.push_back(doc.row_idx);
+    if (doc.size > 0) self.buffer_rows.push_back(doc.row_idx);
   }
-  return {self.epoch, self.shard_idx, self.group_idx, std::move(rows)};
+  return {self.epoch, self.shard_idx, self.group_idx, self.buffer_rows};
 }
 
 NB_MODULE(bpe, m) {
@@ -1422,13 +1398,11 @@ NB_MODULE(bpe, m) {
 
   nb::class_<Tokenizer>(m, "Tokenizer")
     .def(
-      "__init__",
-      [](Tokenizer* self, const std::vector<std::pair<Token, Token>>& merges) {
-        new (self) Tokenizer();
-        init_tokenizer(*self, merges);
-      },
+      nb::new_(&make_tokenizer),
       "merges"_a,
-      "Build a tokenizer from a well-formed merge list."
+      "n_threads"_a = 1,
+      "Build a tokenizer from a well-formed merge list. n_threads is how many "
+      "workers every batched call on it spreads itself over."
     )
 
     .def(
@@ -1441,33 +1415,14 @@ NB_MODULE(bpe, m) {
 
     .def(
       "encode_batch",
-      // views rather than owning strings, so no text is copied. Each view
-      // borrows the utf-8 buffer its str caches, which is kept alive by the
-      // list, which the call frame holds for as long as this runs. That is
-      // only true because batch is a list: any other iterable would be
-      // materialised into a list that nanobind drops before the body runs
-      [](
-        const Tokenizer& self,
-        const std::vector<std::string_view>& texts,
-        int n_threads,
-        bool no_special
-      ) {
-        std::vector<std::vector<Token>> out(texts.size());
-        encode_batch_(
-          self,
-          texts,
-          [&out](size_t i) -> std::vector<Token>& { return out[i]; },
-          n_threads,
-          no_special
-        );
-        return out;
-      },
+      &encode_batch,
+      // forced to be list instead of sequence
+      // mostly for string_view to work correctly in nanobind
       nb::sig(
-        "def encode_batch(self, batch: list[str], n_threads: int = 1, "
+        "def encode_batch(self, batch: list[str], "
         "no_special: bool = False) -> list[list[int]]"
       ),
       "batch"_a,
-      "n_threads"_a = 1,
       "no_special"_a = false,
       nb::call_guard<nb::gil_scoped_release>(),
       "Encode a batch of texts, returning the tokens of each. With "
@@ -1497,15 +1452,11 @@ NB_MODULE(bpe, m) {
 
     .def(
       "decode_batch",
-      [](
-        const Tokenizer& self,
-        const std::vector<std::vector<Token>>& tokens,
-        int n_threads
-      ) {
+      [](const Tokenizer& self, const std::vector<std::vector<Token>>& tokens) {
         std::vector<std::string> raw;
         {
           nb::gil_scoped_release guard;
-          raw = decode_batch(self, tokens, n_threads);
+          raw = decode_batch(self, tokens);
         }
 
         // a sequence can be sliced mid-character, so the bytes are not always
@@ -1525,7 +1476,6 @@ NB_MODULE(bpe, m) {
         return out;
       },
       "tokens"_a,
-      "n_threads"_a = 1,
       "Decode a batch of token sequences. Bytes that are not valid utf-8 are"
       "replaced with U+FFFD as bytes.decode(\"utf-8\", errors=\"replace\") "
       "would."
@@ -1541,7 +1491,6 @@ NB_MODULE(bpe, m) {
       "n_batch"_a,
       "max_context_len"_a,
       "max_doc"_a = false,
-      "n_threads"_a = 1,
       "state"_a.none() = nb::none(),
       // the loader only borrows the tokenizer, so keep it alive with the loader
       nb::keep_alive<1, 3>(),
