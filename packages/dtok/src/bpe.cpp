@@ -396,6 +396,11 @@ struct Tokenizer {
   /// token id -> its bytes: the 256 single bytes, one entry per merge, then
   /// the special tokens
   std::vector<std::string> vocab;
+  /// token id -> how many bytes of source text it stands for. The specials get
+  /// 0 rather than the length of their spelling, since they mark a boundary
+  /// instead of standing for any of the text, and one trailing 0 covers the
+  /// padding id (== vocab.size()) the loader writes.
+  std::vector<uint32_t> byte_len;
   int n_threads = 1;
 };
 
@@ -433,6 +438,15 @@ std::unique_ptr<Tokenizer> make_tokenizer(
   for (const auto special : SPECIALS) {
     self.vocab.emplace_back(special);
   }
+
+  // the same shape as vocab, folded bottom-up the same way, plus the trailing
+  // slot for the padding id
+  self.byte_len.reserve(self.vocab.size() + 1);
+  self.byte_len.assign(256, 1);
+  for (const auto& [l, r] : merges) {
+    self.byte_len.push_back(self.byte_len[l] + self.byte_len[r]);
+  }
+  self.byte_len.resize(self.vocab.size() + 1, 0);
 
   return owned;
 }
@@ -1299,12 +1313,17 @@ size_t pack_batch(
 }
 
 /// Fills one pass of n_batch rows with best fit decreasing packing, refilling
-/// the buffer as it drains. Returns false only when the shard range yields
-/// nothing more to pack, which leaves the tensors as the caller passed them.
-ResumeState bfdloader_next(
+/// the buffer as it drains. Returns how many of the packed tokens are real
+/// document tokens rather than padding, how many bytes of source text those
+/// input tokens stand for, and the same for the target tokens. The two byte
+/// counts differ by the first token of every document, which the input carries
+/// as context but the target never predicts: the input count is the text fed
+/// to the model, the target count is the text whose probability it was scored
+/// on.
+std::tuple<size_t, size_t, size_t> bfdloader_next(
   BFDLoader& self,
   nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> input,
-  nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> target,
+  nb::ndarray<int64_t, nb::ndim<1>, nb::device::cpu, nb::c_contig> target,
   nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> doc_starts
 ) {
   Token* input_data = input.data();
@@ -1340,8 +1359,22 @@ ResumeState bfdloader_next(
     if (self.buffer_live_size != 0) break;
   }
 
+  size_t n_tokens = 0;
+  size_t n_input_bytes = 0;
+  size_t n_target_bytes = 0;
   for (size_t row = 0; row < self.n_batch; row++) {
     const size_t pad = self.batch_cap[row];
+    const size_t size = self.max_context_len - pad;
+    n_tokens += size;
+
+    // the padding is not written yet, so this only reads the packed head of
+    // the row. byte_len gives the specials 0, so the eos a document's last
+    // target carries costs nothing
+    const size_t at = row * self.max_context_len;
+    for (size_t i = 0; i < size; i++) {
+      n_input_bytes += self.t.byte_len[input_data[at + i]];
+      n_target_bytes += self.t.byte_len[target_data[at + i]];
+    }
 
     std::fill_n(
       input_data + (row + 1) * self.max_context_len - pad,
@@ -1362,6 +1395,11 @@ ResumeState bfdloader_next(
     );
   }
 
+  return {n_tokens, n_input_bytes, n_target_bytes};
+}
+
+/// The state a loader needs to resume from right after the last pass.
+ResumeState bfdloader_state(BFDLoader& self) {
   self.buffer_rows.clear();
   for (const auto& doc : self.buffer) {
     if (doc.size > 0) self.buffer_rows.push_back(doc.row_idx);
@@ -1508,13 +1546,24 @@ NB_MODULE(bpe, m) {
       &bfdloader_next,
       nb::sig(
         "def next(self, input: torch.Tensor, target: torch.Tensor, doc_start: "
-        "torch.Tensor) -> tuple[int, int, int, list[int]]"
+        "torch.Tensor) -> tuple[int, int, int]"
       ),
       nb::call_guard<nb::gil_scoped_release>(),
       "Pack one pass of n_batch rows into the tensors and return the "
-      "(epoch, shard_idx, group_idx, buffered row indices) a loader needs to "
-      "resume "
-      "from right after this pass. Saving it is the caller's problem. input is "
-      "int32, target and doc_start are int64."
+      "(non padding tokens, bytes of those input tokens, bytes of those "
+      "target tokens) of the batch. The specials count as no bytes, so the "
+      "target count is the text the batch scores a model on and the input "
+      "count is the text it feeds one. input is int32, target and doc_start "
+      "are int64."
+    )
+
+    .def(
+      "state",
+      &bfdloader_state,
+      nb::sig("def state(self) -> tuple[int, int, int, list[int]]"),
+      nb::call_guard<nb::gil_scoped_release>(),
+      "The (epoch, shard_idx, group_idx, buffered row indices) a loader needs "
+      "to resume from right after the last pass. Saving it is the caller's "
+      "problem."
     );
 }

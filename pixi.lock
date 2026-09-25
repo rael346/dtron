@@ -3963,7 +3963,7 @@ packages:
   - python
   license: MIT AND Apache-2.0
   purls:
-  - pkg:pypi/basedpyright?source=compressed-mapping
+  - pkg:pypi/basedpyright?source=hash-mapping
   run_exports: {}
   size: 9612983
   timestamp: 1787566956374
@@ -6578,7 +6578,7 @@ packages:
   license: Apache-2.0
   license_family: APACHE
   purls:
-  - pkg:pypi/marimo?source=compressed-mapping
+  - pkg:pypi/marimo?source=hash-mapping
   run_exports: {}
   size: 35082521
   timestamp: 1787015307924
@@ -6812,7 +6812,7 @@ packages:
   - python_abi 3.14.* *_cp314
   license: BSD-3-Clause
   purls:
-  - pkg:pypi/psutil?source=compressed-mapping
+  - pkg:pypi/psutil?source=hash-mapping
   run_exports: {}
   size: 242631
   timestamp: 1787417424394
@@ -7000,7 +7000,7 @@ packages:
   - __osx >=11.0
   license: MIT
   purls:
-  - pkg:pypi/ruff?source=compressed-mapping
+  - pkg:pypi/ruff?source=hash-mapping
   run_exports: {}
   size: 8177581
   timestamp: 1787865392183
