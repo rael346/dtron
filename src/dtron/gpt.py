@@ -1,6 +1,8 @@
 import contextlib
 import dataclasses
+import functools
 import math
+import random
 import typing
 
 import dtok.bpe
@@ -15,6 +17,8 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
+import dtron.core_eval
+
 
 @dataclasses.dataclass(frozen=True)
 class GPTTrainConfig:
@@ -28,12 +32,36 @@ class GPTTrainConfig:
 
     learning_rate: float
     train_steps: int
-    eval_every: int
-    eval_steps: int
+
+    core_eval_path: str
+    eval_core_every: int
+    # items scored per task, -1 for all of them
+    eval_core_max_items: int
+    eval_bpb_every: int
+    eval_bpb_steps: int
 
 
 @typing.final
 class GPTTrainer:
+    @staticmethod
+    def eval_mode[**P, R](
+        fn: typing.Callable[typing.Concatenate[GPTTrainer, P], R],
+    ) -> typing.Callable[typing.Concatenate[GPTTrainer, P], R]:
+        """Run a method with the model in eval mode, restoring the previous
+        mode afterwards (so nested calls and exceptions are safe)."""
+
+        @functools.wraps(fn)
+        def wrapper(self: GPTTrainer, *args: P.args, **kwargs: P.kwargs) -> R:
+            was_training = self.model.training
+
+            self.model.eval()
+            result = fn(self, *args, **kwargs)
+            self.model.train(was_training)
+
+            return result
+
+        return wrapper
+
     def __init__(self, config: GPTTrainConfig, model_config: GPTConfig) -> None:
         self.config = config
         self.model_config = model_config
@@ -101,7 +129,7 @@ class GPTTrainer:
             device="cpu",
             pin_memory=True,
         )
-        self.doc_starts = torch.empty(
+        self.doc_ids = torch.empty(
             model_config.n_batch,
             model_config.max_context_len,
             dtype=torch.int64,
@@ -111,7 +139,10 @@ class GPTTrainer:
 
         self.copy_done = torch.cuda.Event()
 
+        self.core_tasks = dtron.core_eval.load_tasks(config.core_eval_path)
+
     @torch.no_grad()
+    @eval_mode
     def eval_bpb(self):
         total_nats = torch.zeros(
             (), dtype=torch.float32, device=self.model_config.device
@@ -119,21 +150,17 @@ class GPTTrainer:
         total_bytes = 0
         first_special = self.model_config.vocab_size - len(dtok.bpe.SPECIALS)
 
-        for _ in range(self.config.eval_steps):
+        for _ in range(self.config.eval_bpb_steps):
             self.copy_done.synchronize()
-            _, _, n_bytes = self.eval_loader.next(
-                self.input, self.target, self.doc_starts
-            )
+            _, _, n_bytes = self.eval_loader.next(self.input, self.target, self.doc_ids)
             total_bytes += n_bytes
 
             input_gpu = self.input.to(self.model_config.device, non_blocking=True)
             target_gpu = self.target.to(self.model_config.device, non_blocking=True)
-            doc_starts_gpu = self.doc_starts.to(
-                self.model_config.device, non_blocking=True
-            )
+            doc_ids_gpu = self.doc_ids.to(self.model_config.device, non_blocking=True)
             self.copy_done.record()
 
-            window_mask, full_mask = self.make_masks(doc_starts_gpu)
+            window_mask, full_mask = self.make_masks(doc_ids_gpu)
             logits = self.compiled_model(input_gpu, window_mask, full_mask)
 
             # reduction="none" because each token is weighted by its own
@@ -149,31 +176,104 @@ class GPTTrainer:
 
         return total_nats.item() / (math.log(2) * total_bytes)
 
+    @torch.no_grad()
+    @eval_mode
+    def eval_core(self) -> dict[str, float]:
+        """Accuracy of every CORE task, each prompt packed as its own doc."""
+        device = self.model_config.device
+        vocab_size = self.model_config.vocab_size
+
+        # a fixed seed gives every eval the same fewshots
+        loader = dtron.core_eval.TaskLoader(
+            self.model_config.n_batch,
+            self.model_config.max_context_len,
+            vocab_size,
+            self.tokenizer,
+            random.Random(42),
+        )
+
+        accs: dict[str, float] = {}
+        for task in self.core_tasks:
+            n_items = len(task.items)
+            if self.config.eval_core_max_items != -1:
+                n_items = min(n_items, self.config.eval_core_max_items)
+            loader.load_new_task(task, (0, n_items))
+            n_seqs = len(loader.seq_lens)
+
+            # the last bucket collects padding and is never read as a prompt
+            sums = torch.zeros(n_seqs + 1, dtype=torch.float32, device=device)
+            counts = torch.zeros(n_seqs + 1, dtype=torch.float32, device=device)
+            misses = torch.zeros(n_seqs + 1, dtype=torch.float32, device=device)
+
+            while True:
+                # the loader writes the pinned buffers a prior H2D may still read
+                self.copy_done.synchronize()
+                if not loader.next(self.input, self.target, self.doc_ids):
+                    break
+
+                input_gpu = self.input.to(device, non_blocking=True)
+                target_gpu = self.target.to(device, non_blocking=True)
+                doc_ids_gpu = self.doc_ids.to(device, non_blocking=True)
+                self.copy_done.record()
+
+                window_mask, full_mask = self.make_masks(doc_ids_gpu)
+                logits = self.compiled_model(input_gpu, window_mask, full_mask)
+                logits = logits.view(-1, vocab_size)
+
+                loss = F.cross_entropy(
+                    logits,
+                    target_gpu,
+                    ignore_index=vocab_size,
+                    reduction="none",
+                )
+                valid = (target_gpu != vocab_size).float()
+                ids = doc_ids_gpu.view(-1)
+                seg = torch.where(ids < 0, n_seqs, ids)
+
+                sums.scatter_add_(0, seg, loss.float())
+                counts.scatter_add_(0, seg, valid)
+                misses.scatter_add_(
+                    0, seg, (logits.argmax(-1) != target_gpu).float() * valid
+                )
+
+            correct = torch.empty(0)
+            match task.type:
+                case "LM":
+                    correct = misses[:n_seqs] == 0
+                case "MC" | "schema":
+                    mean = (sums[:n_seqs] / counts[:n_seqs]).view(n_items, -1)
+                    gold = torch.tensor(
+                        [item.gold for item in task.items[:n_items]], device=device
+                    )
+                    correct = mean.argmin(-1) == gold
+
+            accs[task.label] = correct.float().mean().item()
+
+        return accs
+
     def train(self):
         total_input_bytes = 0
         for step in range(self.config.train_steps):
-            if step % self.config.eval_every == 0:
-                self.model.eval()
-
+            if step % self.config.eval_bpb_every == 0:
                 bpb = self.eval_bpb()
                 print(f"step {step}: {total_input_bytes / 1e9:.3f} GB: bpb {bpb:.4f}")
 
-                self.model.train()
+            if step % self.config.eval_core_every == 0:
+                for label, acc in self.eval_core().items():
+                    print(f"step {step}: {label}: acc {acc:.4f}")
 
             self.copy_done.synchronize()
             _, n_input_bytes, _ = self.train_loader.next(
-                self.input, self.target, self.doc_starts
+                self.input, self.target, self.doc_ids
             )
             total_input_bytes += n_input_bytes
 
             input_gpu = self.input.to(self.model_config.device, non_blocking=True)
             target_gpu = self.target.to(self.model_config.device, non_blocking=True)
-            doc_starts_gpu = self.doc_starts.to(
-                self.model_config.device, non_blocking=True
-            )
+            doc_ids_gpu = self.doc_ids.to(self.model_config.device, non_blocking=True)
             self.copy_done.record()
 
-            window_mask, full_mask = self.make_masks(doc_starts_gpu)
+            window_mask, full_mask = self.make_masks(doc_ids_gpu)
 
             logits = self.compiled_model(input_gpu, window_mask, full_mask)
             loss = F.cross_entropy(
@@ -185,15 +285,15 @@ class GPTTrainer:
             loss.backward()
             self.optimizer.step()
 
-    def make_masks(self, doc_starts: torch.Tensor) -> tuple[BlockMask, BlockMask]:
+    def make_masks(self, doc_ids: torch.Tensor) -> tuple[BlockMask, BlockMask]:
         def causal(b, h, q, kv):
             return q >= kv
 
         def same_doc(b, h, q, kv):
-            return doc_starts[b, q] == doc_starts[b, kv]
+            return doc_ids[b, q] == doc_ids[b, kv]
 
         def kv_not_pad(b, h, q, kv):
-            return doc_starts[b, kv] != self.model_config.max_context_len
+            return doc_ids[b, kv] >= 0
 
         def windowed(b, h, q, kv):
             return q - kv < self.model_config.window_size
@@ -204,7 +304,7 @@ class GPTTrainer:
             H=None,
             Q_LEN=self.model_config.max_context_len,
             KV_LEN=self.model_config.max_context_len,
-            device=doc_starts.device,
+            device=doc_ids.device,
         )
         window = self.compiled_create_block_mask(
             mask_mod=and_masks(causal, same_doc, kv_not_pad, windowed),
@@ -212,7 +312,7 @@ class GPTTrainer:
             H=None,
             Q_LEN=self.model_config.max_context_len,
             KV_LEN=self.model_config.max_context_len,
-            device=doc_starts.device,
+            device=doc_ids.device,
         )
         return window, full
 

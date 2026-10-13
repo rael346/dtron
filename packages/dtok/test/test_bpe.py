@@ -252,37 +252,56 @@ def expected_batch(
 
     input: list[list[int]] = []
     target: list[list[int]] = []
-    doc_starts: list[list[int]] = []
+    doc_ids: list[list[int]] = []
     for docs in rows:
         row_input: list[int] = []
         row_target: list[int] = []
-        row_starts: list[int] = []
+        row_ids: list[int] = []
         for doc in docs:
             # a doc the loader cut off fills the row by itself: its T + 1'th
             # token is only the last target, so no eos is appended
             if len(doc) > T:
                 row_input = [ord(char) for char in doc[:T]]
                 row_target = [ord(char) for char in doc[1 : T + 1]]
-                row_starts = [0] * T
+                row_ids = [0] * T
                 continue
 
-            start = len(row_input)
+            doc_id = len(row_ids) and row_ids[-1] + 1
             for i, char in enumerate(doc):
                 row_input.append(ord(char))
                 row_target.append(ord(doc[i + 1]) if i + 1 < len(doc) else EOS)
-                row_starts.append(start)
+                row_ids.append(doc_id)
 
         pad = T - len(row_input)
         input.append(row_input + [vocab_size] * pad)
         target.append(row_target + [vocab_size] * pad)
-        # the tail no doc reached is marked with the row length itself
-        doc_starts.append(row_starts + [T] * pad)
+        # the tail no doc reached is marked with -1
+        doc_ids.append(row_ids + [-1] * pad)
 
     return (
         torch.tensor(input, dtype=torch.int32),
         torch.tensor(target, dtype=torch.int64),
-        torch.tensor(doc_starts, dtype=torch.int64),
+        torch.tensor(doc_ids, dtype=torch.int64),
     )
+
+
+def assert_doc_ids(doc_ids: torch.Tensor, exp_ids: torch.Tensor):
+    """The loader numbers docs across the batch in packing order, so compare
+    the docs each id marks rather than the ids themselves."""
+    real = doc_ids[doc_ids != -1]
+    assert (doc_ids == -1).equal(exp_ids == -1)
+    assert sorted(set(real.tolist())) == list(range(len(set(real.tolist()))))
+
+    relabeled = torch.full_like(doc_ids, -1)
+    for r, row in enumerate(doc_ids.tolist()):
+        seen: dict[int, int] = {}
+        for i, doc_id in enumerate(row):
+            if doc_id != -1:
+                relabeled[r, i] = seen.setdefault(doc_id, len(seen))
+    torch.testing.assert_close(relabeled, exp_ids)
+    # an id belongs to a single row
+    rows_per_id = {(r, d) for r, row in enumerate(doc_ids.tolist()) for d in row if d != -1}
+    assert len(rows_per_id) == len(set(real.tolist()))
 
 
 def test_bfdloader_batch(write_shards: pathlib.Path):
@@ -297,13 +316,13 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
     )
 
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
-    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
-    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+    target = torch.empty(B * T, dtype=torch.int64, device="cpu")
+    doc_ids = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
     # two epochs
     for i in range(len(BATCHES) * 2):
         n_tokens, n_input_bytes, n_target_bytes = loader.next(
-            input, target, doc_starts
+            input, target, doc_ids
         )
 
         batch = BATCHES[i % B]
@@ -315,10 +334,10 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
         assert (n_tokens, n_input_bytes) == (exp_tokens, exp_tokens)
         assert n_target_bytes == exp_tokens - n_docs
 
-        exp_input, exp_target, exp_starts = expected_batch(batch, T)
-        torch.testing.assert_close(doc_starts, exp_starts)
+        exp_input, exp_target, exp_ids = expected_batch(batch, T)
+        assert_doc_ids(doc_ids, exp_ids)
         torch.testing.assert_close(input, exp_input)
-        torch.testing.assert_close(target, exp_target)
+        torch.testing.assert_close(target.view(B, T), exp_target)
 
 
 def test_bfdloader_max_doc(write_shards: pathlib.Path):
@@ -334,13 +353,13 @@ def test_bfdloader_max_doc(write_shards: pathlib.Path):
     )
 
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
-    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
-    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+    target = torch.empty(B * T, dtype=torch.int64, device="cpu")
+    doc_ids = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
     # two epochs
     for i in range(len(BATCHES_MAX_DOC) * 2):
         n_tokens, n_input_bytes, n_target_bytes = loader.next(
-            input, target, doc_starts
+            input, target, doc_ids
         )
 
         batch = BATCHES_MAX_DOC[i % len(BATCHES_MAX_DOC)]
@@ -352,18 +371,18 @@ def test_bfdloader_max_doc(write_shards: pathlib.Path):
         assert (n_tokens, n_input_bytes) == (exp_tokens, exp_tokens)
         assert n_target_bytes == exp_tokens - n_docs + n_cut
 
-        exp_input, exp_target, exp_starts = expected_batch(batch, T)
-        torch.testing.assert_close(doc_starts, exp_starts)
+        exp_input, exp_target, exp_ids = expected_batch(batch, T)
+        assert_doc_ids(doc_ids, exp_ids)
         torch.testing.assert_close(input, exp_input)
-        torch.testing.assert_close(target, exp_target)
+        torch.testing.assert_close(target.view(B, T), exp_target)
 
 
 @pytest.mark.parametrize("n_batch_stop", [1, 2, 3, 4])
 def test_bfdloader_max_doc_resume(write_shards: pathlib.Path, n_batch_stop: int):
     B, T = 4, 8
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
-    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
-    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+    target = torch.empty(B * T, dtype=torch.int64, device="cpu")
+    doc_ids = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
     # stopping after the first batch leaves a cut off doc in the buffer, so the
     # rebuild has to cut it off again to give the same batch back
@@ -377,7 +396,7 @@ def test_bfdloader_max_doc_resume(write_shards: pathlib.Path, n_batch_stop: int)
         max_doc=True,
     )
     for _ in range(n_batch_stop):
-        loader.next(input, target, doc_starts)
+        loader.next(input, target, doc_ids)
     state = loader.state()
 
     resume_loader = dtok.bpe.BFDLoader(
@@ -391,20 +410,20 @@ def test_bfdloader_max_doc_resume(write_shards: pathlib.Path, n_batch_stop: int)
         state=state,
     )
     for i in range(n_batch_stop, len(BATCHES_MAX_DOC)):
-        resume_loader.next(input, target, doc_starts)
+        resume_loader.next(input, target, doc_ids)
 
-        exp_input, exp_target, exp_starts = expected_batch(BATCHES_MAX_DOC[i], T)
-        torch.testing.assert_close(doc_starts, exp_starts)
+        exp_input, exp_target, exp_ids = expected_batch(BATCHES_MAX_DOC[i], T)
+        assert_doc_ids(doc_ids, exp_ids)
         torch.testing.assert_close(input, exp_input)
-        torch.testing.assert_close(target, exp_target)
+        torch.testing.assert_close(target.view(B, T), exp_target)
 
 
 @pytest.mark.parametrize("n_batch_stop", [1, 2, 3])
 def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
     B, T = len(BATCHES), 8
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
-    target = torch.empty(B, T, dtype=torch.int64, device="cpu")
-    doc_starts = torch.empty(B, T, dtype=torch.int64, device="cpu")
+    target = torch.empty(B * T, dtype=torch.int64, device="cpu")
+    doc_ids = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
     loader = dtok.bpe.BFDLoader(
         dataset_path=str(write_shards),
@@ -416,7 +435,7 @@ def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
     )
 
     for _ in range(n_batch_stop):
-        loader.next(input, target, doc_starts)
+        loader.next(input, target, doc_ids)
     state = loader.state()
 
     resume_loader = dtok.bpe.BFDLoader(
@@ -430,9 +449,9 @@ def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
     )
 
     for i in range(n_batch_stop, len(BATCHES)):
-        resume_loader.next(input, target, doc_starts)
+        resume_loader.next(input, target, doc_ids)
 
-        exp_input, exp_target, exp_starts = expected_batch(BATCHES[i], T)
-        torch.testing.assert_close(doc_starts, exp_starts)
+        exp_input, exp_target, exp_ids = expected_batch(BATCHES[i], T)
+        assert_doc_ids(doc_ids, exp_ids)
         torch.testing.assert_close(input, exp_input)
-        torch.testing.assert_close(target, exp_target)
+        torch.testing.assert_close(target.view(B, T), exp_target)

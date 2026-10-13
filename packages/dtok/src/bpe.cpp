@@ -923,6 +923,9 @@ struct BFDLoader {
   /// the remaining capacity for each batch
   std::vector<size_t> batch_cap;
 
+  /// how many documents the batch holds, the id of its next one
+  int64_t batch_docs;
+
   /// the buffer state in row_idx
   /// to be returned for ResumeState
   std::vector<size_t> buffer_rows;
@@ -1230,7 +1233,7 @@ size_t pack_batch(
   BFDLoader& self,
   Token* input,
   int64_t* target,
-  int64_t* doc_starts
+  int64_t* doc_ids
 ) {
   const Token eos = get_special_index(self.t.merge_table.size(), ST_EOS);
   const size_t row_len = self.max_context_len;
@@ -1268,10 +1271,11 @@ size_t pack_batch(
         input[at + i] = tokens[i];
         // no eos here: the document did not end, the row ran out
         target[at + i] = tokens[i + 1];
-        doc_starts[at + i] = 0;
+        doc_ids[at + i] = self.batch_docs;
       }
 
       self.batch_cap[best] = 0;
+      self.batch_docs += 1;
       packed += 1;
       doc.row_idx = 0;
       doc.size = 0;
@@ -1299,10 +1303,11 @@ size_t pack_batch(
       input[at + i] = tokens[i];
       // the doc predicts its own next token, and its end predicts eos
       target[at + i] = i + 1 < doc.size ? tokens[i + 1] : eos;
-      doc_starts[at + i] = static_cast<int64_t>(start);
+      doc_ids[at + i] = self.batch_docs;
     }
 
     self.batch_cap[best] -= doc.size;
+    self.batch_docs += 1;
     packed += 1;
     doc.row_idx = 0;
     doc.size = 0;
@@ -1324,13 +1329,14 @@ std::tuple<size_t, size_t, size_t> bfdloader_next(
   BFDLoader& self,
   nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> input,
   nb::ndarray<int64_t, nb::ndim<1>, nb::device::cpu, nb::c_contig> target,
-  nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> doc_starts
+  nb::ndarray<int64_t, nb::ndim<2>, nb::device::cpu, nb::c_contig> doc_ids
 ) {
   Token* input_data = input.data();
   int64_t* target_data = target.data();
-  int64_t* doc_starts_data = doc_starts.data();
+  int64_t* doc_ids_data = doc_ids.data();
 
   self.batch_cap.assign(self.n_batch, self.max_context_len);
+  self.batch_docs = 0;
 
   size_t packed = 0;
   while (true) {
@@ -1353,7 +1359,7 @@ std::tuple<size_t, size_t, size_t> bfdloader_next(
       continue;
     }
 
-    packed += pack_batch(self, input_data, target_data, doc_starts_data);
+    packed += pack_batch(self, input_data, target_data, doc_ids_data);
 
     // leftovers mean the rows are as full as best fit can make them
     if (self.buffer_live_size != 0) break;
@@ -1389,9 +1395,9 @@ std::tuple<size_t, size_t, size_t> bfdloader_next(
     );
 
     std::fill_n(
-      doc_starts_data + (row + 1) * self.max_context_len - pad,
+      doc_ids_data + (row + 1) * self.max_context_len - pad,
       pad,
-      static_cast<int64_t>(self.max_context_len)
+      static_cast<int64_t>(-1)
     );
   }
 
@@ -1545,7 +1551,7 @@ NB_MODULE(bpe, m) {
       "next",
       &bfdloader_next,
       nb::sig(
-        "def next(self, input: torch.Tensor, target: torch.Tensor, doc_start: "
+        "def next(self, input: torch.Tensor, target: torch.Tensor, doc_ids: "
         "torch.Tensor) -> tuple[int, int, int]"
       ),
       nb::call_guard<nb::gil_scoped_release>(),
@@ -1553,8 +1559,8 @@ NB_MODULE(bpe, m) {
       "(non padding tokens, bytes of those input tokens, bytes of those "
       "target tokens) of the batch. The specials count as no bytes, so the "
       "target count is the text the batch scores a model on and the input "
-      "count is the text it feeds one. input is int32, target and doc_start "
-      "are int64."
+      "count is the text it feeds one. doc_ids numbers the docs of the batch "
+      "from 0, -1 for padding. input is int32, target and doc_ids are int64."
     )
 
     .def(
