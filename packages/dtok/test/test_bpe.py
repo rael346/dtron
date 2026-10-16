@@ -321,6 +321,15 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
 
     # two epochs
     for i in range(len(BATCHES) * 2):
+        if i == len(BATCHES):
+            # the pass is spent, so every call is an all padding batch until a
+            # reset starts over from the first shard
+            for _ in range(2):
+                assert loader.next(input, target, doc_ids) == (0, 0, 0)
+                assert (doc_ids == -1).all()
+            loader.reset()
+            assert loader.state() == (0, 0, [])
+
         n_tokens, n_input_bytes, n_target_bytes = loader.next(
             input, target, doc_ids
         )
@@ -338,6 +347,7 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
         assert_doc_ids(doc_ids, exp_ids)
         torch.testing.assert_close(input, exp_input)
         torch.testing.assert_close(target.view(B, T), exp_target)
+
 
 
 def test_bfdloader_max_doc(write_shards: pathlib.Path):
@@ -358,6 +368,15 @@ def test_bfdloader_max_doc(write_shards: pathlib.Path):
 
     # two epochs
     for i in range(len(BATCHES_MAX_DOC) * 2):
+        if i == len(BATCHES_MAX_DOC):
+            # the pass is spent, so every call is an all padding batch until a
+            # reset starts over from the first shard
+            for _ in range(2):
+                assert loader.next(input, target, doc_ids) == (0, 0, 0)
+                assert (doc_ids == -1).all()
+            loader.reset()
+            assert loader.state() == (0, 0, [])
+
         n_tokens, n_input_bytes, n_target_bytes = loader.next(
             input, target, doc_ids
         )
@@ -407,8 +426,8 @@ def test_bfdloader_max_doc_resume(write_shards: pathlib.Path, n_batch_stop: int)
         n_batch=B,
         max_context_len=T,
         max_doc=True,
-        state=state,
     )
+    resume_loader.load_state(state)
     for i in range(n_batch_stop, len(BATCHES_MAX_DOC)):
         resume_loader.next(input, target, doc_ids)
 
@@ -445,8 +464,8 @@ def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
         buffer_cap=4,
         n_batch=B,
         max_context_len=T,
-        state=state,
     )
+    resume_loader.load_state(state)
 
     for i in range(n_batch_stop, len(BATCHES)):
         resume_loader.next(input, target, doc_ids)

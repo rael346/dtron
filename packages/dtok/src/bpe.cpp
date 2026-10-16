@@ -892,8 +892,8 @@ struct Doc {
   size_t size;
 };
 
-/// (epoch, shard_idx, group_idx, row indices of the buffered docs)
-using ResumeState = std::tuple<size_t, size_t, size_t, std::vector<size_t>>;
+/// (shard_idx, group_idx, row indices of the buffered docs)
+using ResumeState = std::tuple<size_t, size_t, std::vector<size_t>>;
 
 struct BFDLoader {
   fs::path dataset_path;
@@ -907,7 +907,6 @@ struct BFDLoader {
   size_t shard_last;
   const Tokenizer& t;
 
-  size_t epoch;
   size_t shard_idx;
   size_t group_idx;
   /// token arena for the docs
@@ -1099,8 +1098,7 @@ std::unique_ptr<BFDLoader> make_bfdloader(
   size_t buffer_cap,
   size_t n_batch,
   size_t max_context_len,
-  bool max_doc,
-  const std::optional<ResumeState>& state
+  bool max_doc
 ) {
   std::error_code code;
   if (!fs::is_directory(dataset_path, code))
@@ -1128,16 +1126,6 @@ std::unique_ptr<BFDLoader> make_bfdloader(
       throw std::invalid_argument("shard " + shard.string() + " is not a file");
   }
 
-  if (state) {
-    const size_t saved_shard = std::get<1>(*state);
-    if (saved_shard < first || saved_shard >= last)
-      throw std::invalid_argument(
-        "the saved shard " + std::to_string(saved_shard)
-        + " is outside the shard range [" + std::to_string(first) + ", "
-        + std::to_string(last) + ")"
-      );
-  }
-
   const size_t stride = max_context_len + 1;
   auto self = std::unique_ptr<BFDLoader>(new BFDLoader{
     .dataset_path = root,
@@ -1148,9 +1136,8 @@ std::unique_ptr<BFDLoader> make_bfdloader(
     .shard_first = first,
     .shard_last = last,
     .t = tokenizer,
-    .epoch = state ? std::get<0>(*state) : 0,
-    .shard_idx = state ? std::get<1>(*state) : first,
-    .group_idx = state ? std::get<2>(*state) : 0,
+    .shard_idx = first,
+    .group_idx = 0,
     .tokens = std::vector<Token>(buffer_cap * stride),
     .buffer = std::vector<Doc>(buffer_cap),
     .buffer_live_size = 0,
@@ -1166,7 +1153,6 @@ std::unique_ptr<BFDLoader> make_bfdloader(
   self->buffer_rows.reserve(buffer_cap);
 
   open_shard(*self);
-  if (state) rebuild_buffer(*self, std::get<3>(*state));
 
   return self;
 }
@@ -1342,13 +1328,11 @@ std::tuple<size_t, size_t, size_t> bfdloader_next(
   while (true) {
     // if the buffer is empty and the shard is spent
     if (self.buffer_live_size == 0 && !refill(self)) {
-      // if end of the shard range, loop back to the first shard
-      if (self.shard_idx + 1 == self.shard_last) {
-        self.shard_idx = self.shard_first;
-        self.epoch += 1;
-      } else {
-        self.shard_idx += 1;
-      }
+      // the range is spent: hand back what was packed, and an all padding
+      // batch (0 tokens) on every call after until a reset
+      if (self.shard_idx + 1 == self.shard_last) break;
+
+      self.shard_idx += 1;
       open_shard(self);
       self.group_idx = 0;
 
@@ -1410,7 +1394,36 @@ ResumeState bfdloader_state(BFDLoader& self) {
   for (const auto& doc : self.buffer) {
     if (doc.size > 0) self.buffer_rows.push_back(doc.row_idx);
   }
-  return {self.epoch, self.shard_idx, self.group_idx, self.buffer_rows};
+  return {self.shard_idx, self.group_idx, self.buffer_rows};
+}
+
+/// Puts the loader back where `state` was taken, dropping whatever it held.
+void bfdloader_load_state(BFDLoader& self, const ResumeState& state) {
+  const size_t saved_shard = std::get<0>(state);
+  if (saved_shard < self.shard_first || saved_shard >= self.shard_last)
+    throw std::invalid_argument(
+      "the saved shard " + std::to_string(saved_shard)
+      + " is outside the shard range [" + std::to_string(self.shard_first)
+      + ", " + std::to_string(self.shard_last) + ")"
+    );
+
+  self.shard_idx = saved_shard;
+  self.group_idx = std::get<1>(state);
+
+  // rebuild_buffer leaves the buffer alone for a state with no rows, so the
+  // docs of the previous position are cleared here
+  for (auto& doc : self.buffer) {
+    doc.size = 0;
+  }
+  self.buffer_live_size = 0;
+
+  open_shard(self);
+  rebuild_buffer(self, std::get<2>(state));
+}
+
+/// Goes back to the first shard, dropping whatever it held.
+void bfdloader_reset(BFDLoader& self) {
+  bfdloader_load_state(self, {self.shard_first, 0, {}});
 }
 
 NB_MODULE(bpe, m) {
@@ -1535,16 +1548,14 @@ NB_MODULE(bpe, m) {
       "n_batch"_a,
       "max_context_len"_a,
       "max_doc"_a = false,
-      "state"_a.none() = nb::none(),
       // the loader only borrows the tokenizer, so keep it alive with the loader
       nb::keep_alive<1, 3>(),
       "Build a loader over a shard range. With max_doc, a document longer "
       "than max_context_len is cut off and packed as a whole row of its own, "
       "whose last target is a real token rather than the eos; without it such "
-      "a document is dropped. With state, the loader picks up "
-      "exactly where the state was taken, so the rest of the pass is the "
-      "batches an uninterrupted pass would have given. The open shard is "
-      "closed when the loader is freed, so it needs no explicit close."
+      "a document is dropped. The loader makes a single pass over the "
+      "range: once it is spent next returns 0 tokens until reset. The open "
+      "shard is closed when the loader is freed, so it needs no explicit close."
     )
 
     .def(
@@ -1566,10 +1577,31 @@ NB_MODULE(bpe, m) {
     .def(
       "state",
       &bfdloader_state,
-      nb::sig("def state(self) -> tuple[int, int, int, list[int]]"),
+      nb::sig("def state(self) -> tuple[int, int, list[int]]"),
       nb::call_guard<nb::gil_scoped_release>(),
-      "The (epoch, shard_idx, group_idx, buffered row indices) a loader needs "
+      "The (shard_idx, group_idx, buffered row indices) a loader needs "
       "to resume from right after the last pass. Saving it is the caller's "
       "problem."
+    )
+
+    .def(
+      "load_state",
+      &bfdloader_load_state,
+      "state"_a,
+      nb::sig(
+        "def load_state(self, state: tuple[int, int, list[int]]) -> None"
+      ),
+      nb::call_guard<nb::gil_scoped_release>(),
+      "Pick up exactly where the state was taken, so the rest of the pass is "
+      "the batches an uninterrupted pass would have given. Whatever the "
+      "loader held before is dropped."
+    )
+
+    .def(
+      "reset",
+      &bfdloader_reset,
+      nb::call_guard<nb::gil_scoped_release>(),
+      "Go back to the start of the shard range, dropping whatever the loader "
+      "held."
     );
 }

@@ -23,6 +23,11 @@ class BaseTask:
 
         return fewshots
 
+    def _item_rng(self, seed: int, idx: int):
+        # one rng per item: its prompt is the same whatever subset or shard
+        # it is evaluated in
+        return random.Random(f"{seed}:{self.label}:{idx}")
+
 
 @dataclasses.dataclass
 class TaskSchema(BaseTask):
@@ -53,20 +58,19 @@ class TaskSchema(BaseTask):
 
     def to_seqs(
         self,
-        rng: random.Random,
         tokenizer: dtok.bpe.Tokenizer,
-        item_range: tuple[int, int],
+        item_indices: list[int],
+        seed: int,
     ):
-        item_left, item_right = item_range
         prompts = [
             prompt
-            for i in range(item_left, item_right)
-            for prompt in self.get_prompts(i, rng)
+            for i in item_indices
+            for prompt in self.get_prompts(i, self._item_rng(seed, i))
         ]
         seqs = tokenizer.encode_batch(prompts, no_special=True)
 
         prefix_lens: list[int] = []
-        for i in range(item_right - item_left):
+        for i in range(len(item_indices)):
             item_seqs = seqs[i * self.n_options : (i + 1) * self.n_options]
             # keep at least one context token per option
             suffix_len = min(
@@ -105,16 +109,15 @@ class TaskLM(BaseTask):
 
     def to_seqs(
         self,
-        rng: random.Random,
         tokenizer: dtok.bpe.Tokenizer,
-        item_range: tuple[int, int],
+        item_indices: list[int],
+        seed: int,
     ):
         prompts_with: list[str] = []
         prompts_without: list[str] = []
 
-        item_left, item_right = item_range
-        for i in range(item_left, item_right):
-            p_without, p_with = self.get_prompts(i, rng)
+        for i in item_indices:
+            p_without, p_with = self.get_prompts(i, self._item_rng(seed, i))
             prompts_without.append(p_without)
             prompts_with.append(p_with)
 
@@ -162,20 +165,19 @@ class TaskMC(BaseTask):
 
     def to_seqs(
         self,
-        rng: random.Random,
         tokenizer: dtok.bpe.Tokenizer,
-        item_range: tuple[int, int],
+        item_indices: list[int],
+        seed: int,
     ):
-        item_left, item_right = item_range
         prompts = [
             prompt
-            for i in range(item_left, item_right)
-            for prompt in self.get_prompts(i, rng)
+            for i in item_indices
+            for prompt in self.get_prompts(i, self._item_rng(seed, i))
         ]
         seqs = tokenizer.encode_batch(prompts, no_special=True)
 
         prefix_lens: list[int] = []
-        for i in range(item_right - item_left):
+        for i in range(len(item_indices)):
             item_seqs = seqs[i * self.n_choices : (i + 1) * self.n_choices]
             # a choice may be a prefix of another, keep at least one scored token
             prefix_len = min(
@@ -302,6 +304,79 @@ def crop_prompts(
         assert prefix_len - num_to_crop >= 1, "start index is being cropped"
 
 
+def select_items(
+    n_total: int, max_items: int, seed: int, label: str, rank: int, world_size: int
+) -> list[int]:
+    """The rank's contiguous share of a seeded random subset of max_items items
+    (-1 for all), so the evaluated items can be recovered from the seed."""
+    rng = random.Random(f"{seed}:{label}")
+    k = n_total if max_items == -1 else min(max_items, n_total)
+    # kept in sampled order: a contiguous share is still a random sample
+    subset = rng.sample(range(n_total), k)
+    return subset[k * rank // world_size : k * (rank + 1) // world_size]
+
+
+@dataclasses.dataclass
+class EncodedTask:
+    task: Task
+    # original index of each evaluated item, in eval order
+    item_indices: list[int]
+    # seqs per item: 1 for LM, one per choice / option otherwise
+    n_per_item: int
+    seq_lens: list[int]
+    prefix_lens: list[int]
+    # every seq back to back
+    seq_tensors: torch.Tensor
+    # (n_items,) on device, None for LM
+    gold: torch.Tensor | None
+
+    @property
+    def seq_to_item(self) -> list[int]:
+        return [i for i in self.item_indices for _ in range(self.n_per_item)]
+
+
+def encode_task(
+    task: Task,
+    item_indices: list[int],
+    seed: int,
+    tokenizer: dtok.bpe.Tokenizer,
+    max_context_len: int,
+    device: str,
+) -> EncodedTask:
+    seqs, prefix_lens = task.to_seqs(tokenizer, item_indices, seed)
+
+    assert all(
+        0 < prefix_len < len(seq) for prefix_len, seq in zip(prefix_lens, seqs)
+    )
+
+    crop_prompts(seqs, prefix_lens, max_context_len)
+
+    gold = None
+    match task.type:
+        case "LM":
+            n_per_item = 1
+        case "MC":
+            n_per_item = task.n_choices
+        case "schema":
+            n_per_item = task.n_options
+    if task.type != "LM":
+        gold = torch.tensor(
+            [task.items[i].gold for i in item_indices], device=device
+        )
+
+    return EncodedTask(
+        task=task,
+        item_indices=item_indices,
+        n_per_item=n_per_item,
+        seq_lens=[len(seq) for seq in seqs],
+        prefix_lens=prefix_lens,
+        seq_tensors=torch.tensor(
+            [t for seq in seqs for t in seq], dtype=torch.int32, device="cpu"
+        ),
+        gold=gold,
+    )
+
+
 @typing.final
 class TaskLoader:
     def __init__(
@@ -309,44 +384,22 @@ class TaskLoader:
         n_batch: int,
         max_context_len: int,
         vocab_size: int,
-        tokenizer: dtok.bpe.Tokenizer,
-        rng: random.Random,
     ) -> None:
         self.n_batch = n_batch
         self.max_context_len = max_context_len
         self.vocab_size = vocab_size
-        self.t = tokenizer
-        self.rng = rng
 
         self.batch_cap: list[int] = [self.max_context_len for _ in range(self.n_batch)]
         self.seq_idx: int = 0
         self.tensor_idx: int = 0
-        self.seq_start: int = 0
         self.seq_lens: list[int] = []
         self.seq_tensors: torch.Tensor = torch.empty(0)
         self.prefix_lens: list[int] = []
 
-    def load_new_task(self, task: Task, item_range: tuple[int, int]):
-        seqs, prefix_lens = task.to_seqs(self.rng, self.t, item_range)
-
-        assert all(
-            0 < prefix_len < len(seq) for prefix_len, seq in zip(prefix_lens, seqs)
-        )
-
-        crop_prompts(seqs, prefix_lens, self.max_context_len)
-
-        self.seq_lens = [len(seq) for seq in seqs]
-        self.seq_tensors = torch.tensor(
-            [t for seq in seqs for t in seq], dtype=torch.int32, device="cpu"
-        )
-        self.prefix_lens = prefix_lens
-        match task.type:
-            case "LM":
-                self.seq_start = item_range[0]
-            case "MC":
-                self.seq_start = item_range[0] * task.n_choices
-            case "schema":
-                self.seq_start = item_range[0] * task.n_options
+    def load(self, encoded: EncodedTask):
+        self.seq_lens = encoded.seq_lens
+        self.prefix_lens = encoded.prefix_lens
+        self.seq_tensors = encoded.seq_tensors
 
         self.seq_idx = 0
         self.tensor_idx = 0
@@ -379,7 +432,7 @@ class TaskLoader:
             s = self.max_context_len - self.batch_cap[best_idx]
 
             input[best_idx, s : s + seq_len] = seq
-            doc_ids[best_idx, s : s + seq_len] = self.seq_start + self.seq_idx
+            doc_ids[best_idx, s : s + seq_len] = self.seq_idx
             at = best_idx * self.max_context_len + s
             target[at + prefix_len - 1 : at + seq_len - 1] = seq[prefix_len:]
 
