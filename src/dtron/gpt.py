@@ -1,5 +1,4 @@
 import dataclasses
-import functools
 import itertools
 import json
 import math
@@ -100,189 +99,132 @@ class GPTEvalConfig:
     core_seed: int
 
 
-@typing.final
-class GPTEvaluator:
-    """bpb over the eval shards and CORE accuracy, at its own batch size."""
+@torch.no_grad()
+def eval_bpb(
+    model_config: GPTConfig,
+    model: GPT,
+    compiled_model: typing.Callable[..., torch.Tensor],
+    create_mask: typing.Callable[..., BlockMask],
+    batch: PinnedBatch,
+    n_steps: int | None,
+    loader: dtok.bpe.BFDLoader,
+) -> float:
+    was_training = model.training
+    model.eval()
 
-    def __init__(
-        self,
-        model: GPT,
-        model_config: GPTConfig,
-        config: GPTEvalConfig,
-        tokenizer: dtok.bpe.Tokenizer,
-        compiled_model: typing.Callable[..., torch.Tensor],
-        create_mask: typing.Callable[..., BlockMask],
-    ) -> None:
-        self.model = model
-        self.compiled_model = compiled_model
-        self.model_config = model_config
-        self.create_mask = create_mask
+    total_nats = torch.zeros((), dtype=torch.float32, device=model_config.device)
+    total_bytes = 0
+    first_special = model_config.vocab_size - len(dtok.bpe.SPECIALS)
 
-        self.eval_loader = dtok.bpe.BFDLoader(
-            dataset_path=config.dataset_path,
-            tokenizer=tokenizer,
-            shard_range=config.eval_shard_range,
-            buffer_cap=config.loader_buffer_cap,
-            n_batch=config.n_batch,
-            max_context_len=model_config.max_context_len,
-        )
+    for _ in itertools.count() if n_steps is None else range(n_steps):
+        batch.wait()
+        n_tokens, _, n_bytes = loader.next(batch.input, batch.target, batch.doc_ids)
+        if n_tokens == 0:
+            if n_steps is None:
+                break
+            loader.reset()
+            n_tokens, _, n_bytes = loader.next(batch.input, batch.target, batch.doc_ids)
 
-        # no ddp yet: this process evaluates the whole subset
-        rank, world_size = 0, 1
-        self.core_encoded: list[dtron.core_eval.EncodedTask] = []
-        for task in dtron.core_eval.load_tasks(config.core_eval_path):
-            item_indices = dtron.core_eval.select_items(
-                len(task.items),
-                config.core_max_items,
-                config.core_seed,
-                task.label,
-                rank,
-                world_size,
-            )
-            self.core_encoded.append(
-                dtron.core_eval.encode_task(
-                    task,
-                    item_indices,
-                    config.core_seed,
-                    tokenizer,
-                    model_config.max_context_len,
-                    model_config.device,
-                )
-            )
-        self.core_loader = dtron.core_eval.TaskLoader(
-            config.n_batch, model_config.max_context_len, model_config.vocab_size
-        )
+        total_bytes += n_bytes
 
-    def state(self) -> tuple[int, int, list[int]]:
-        return self.eval_loader.state()
-
-    def load_state(self, state: tuple[int, int, list[int]]):
-        self.eval_loader.load_state(state)
-
-    @staticmethod
-    def eval_mode[**P, R](
-        fn: typing.Callable[typing.Concatenate[GPTEvaluator, P], R],
-    ) -> typing.Callable[typing.Concatenate[GPTEvaluator, P], R]:
-        """Run a method with the model in eval mode, restoring the previous
-        mode afterwards (so nested calls and exceptions are safe)."""
-
-        @functools.wraps(fn)
-        def wrapper(self: GPTEvaluator, *args: P.args, **kwargs: P.kwargs) -> R:
-            was_training = self.model.training
-
-            self.model.eval()
-            result = fn(self, *args, **kwargs)
-            self.model.train(was_training)
-
-            return result
-
-        return wrapper
-
-    def forward(self, input: torch.Tensor, doc_ids: torch.Tensor) -> torch.Tensor:
+        input_gpu, target_gpu, doc_ids_gpu = batch.to(model_config.device)
         window_mask, full_mask = make_masks(
-            doc_ids, self.model_config.window_size, self.create_mask
+            doc_ids_gpu, model_config.window_size, create_mask
         )
-        return self.compiled_model(input, window_mask, full_mask)
+        logits = compiled_model(input_gpu, window_mask, full_mask)
 
-    @torch.no_grad()
-    @eval_mode
-    def eval_bpb(self, batch: PinnedBatch, n_steps: int | None) -> float:
-        """bpb over n_steps batches, starting the shards over whenever they run
-        out, or over the rest of the pass for None."""
-        total_nats = torch.zeros(
-            (), dtype=torch.float32, device=self.model_config.device
+        # reduction="none" because each token is weighted by its own
+        # byte length; ignored slots already come back as 0.
+        loss = F.cross_entropy(
+            logits.view(-1, model_config.vocab_size),
+            target_gpu,
+            ignore_index=model_config.vocab_size,
+            reduction="none",
         )
-        total_bytes = 0
-        first_special = self.model_config.vocab_size - len(dtok.bpe.SPECIALS)
 
-        for _ in itertools.count() if n_steps is None else range(n_steps):
+        total_nats += (loss.float() * (target_gpu < first_special)).sum()
+
+    bpb = total_nats.item() / (math.log(2) * total_bytes)
+
+    model.train(was_training)
+    return bpb
+
+
+@torch.no_grad()
+def eval_core(
+    model_config: GPTConfig,
+    model: GPT,
+    compiled_model: typing.Callable[..., torch.Tensor],
+    create_mask: typing.Callable[..., BlockMask],
+    batch: PinnedBatch,
+    core_encoded: list[dtron.core_eval.EncodedTask],
+    core_loader: dtron.core_eval.TaskLoader,
+) -> dict[str, float]:
+    was_training = model.training
+    model.eval()
+
+    # (n_tasks, 2) of [n_correct, n_items]: summed across ranks under ddp
+    tallies = torch.zeros(len(core_encoded), 2, device=model_config.device)
+    for t, encoded in enumerate(core_encoded):
+        n_items = len(encoded.item_indices)
+        core_loader.load(encoded)
+        n_seqs = len(core_loader.seq_lens)
+
+        # the last bucket collects padding and is never read as a prompt
+        sums = torch.zeros(n_seqs + 1, dtype=torch.float32, device=model_config.device)
+        counts = torch.zeros(
+            n_seqs + 1, dtype=torch.float32, device=model_config.device
+        )
+        misses = torch.zeros(
+            n_seqs + 1, dtype=torch.float32, device=model_config.device
+        )
+
+        while True:
+            # the loader writes the pinned buffers a prior H2D may still read
             batch.wait()
-            n_tokens, _, n_bytes = self.eval_loader.next(
-                batch.input, batch.target, batch.doc_ids
+            if not core_loader.next(batch.input, batch.target, batch.doc_ids):
+                break
+
+            input_gpu, target_gpu, doc_ids_gpu = batch.to(model_config.device)
+            window_mask, full_mask = make_masks(
+                doc_ids_gpu, model_config.window_size, create_mask
             )
-            if n_tokens == 0:
-                if n_steps is None:
-                    break
-                self.eval_loader.reset()
-                n_tokens, _, n_bytes = self.eval_loader.next(
-                    batch.input, batch.target, batch.doc_ids
-                )
-            total_bytes += n_bytes
+            logits = compiled_model(input_gpu, window_mask, full_mask)
+            logits = logits.view(-1, model_config.vocab_size)
 
-            input_gpu, target_gpu, doc_ids_gpu = batch.to(self.model_config.device)
-            logits = self.forward(input_gpu, doc_ids_gpu)
-
-            # reduction="none" because each token is weighted by its own
-            # byte length; ignored slots already come back as 0.
             loss = F.cross_entropy(
-                logits.view(-1, self.model_config.vocab_size),
+                logits,
                 target_gpu,
-                ignore_index=self.model_config.vocab_size,
+                ignore_index=model_config.vocab_size,
                 reduction="none",
             )
+            valid = (target_gpu != model_config.vocab_size).float()
+            ids = doc_ids_gpu.view(-1)
+            seg = torch.where(ids < 0, n_seqs, ids)
 
-            total_nats += (loss.float() * (target_gpu < first_special)).sum()
+            sums.scatter_add_(0, seg, loss.float())
+            counts.scatter_add_(0, seg, valid)
+            misses.scatter_add_(
+                0, seg, (logits.argmax(-1) != target_gpu).float() * valid
+            )
 
-        return total_nats.item() / (math.log(2) * total_bytes)
+        if encoded.gold is None:
+            correct = misses[:n_seqs] == 0
+        else:
+            mean = (sums[:n_seqs] / counts[:n_seqs]).view(n_items, -1)
+            correct = mean.argmin(-1) == encoded.gold
 
-    @torch.no_grad()
-    @eval_mode
-    def eval_core(self, batch: PinnedBatch) -> dict[str, float]:
-        """Accuracy of every CORE task, each prompt packed as its own doc."""
-        device = self.model_config.device
-        vocab_size = self.model_config.vocab_size
+        tallies[t, 0] = correct.float().sum()
+        tallies[t, 1] = n_items
 
-        # (n_tasks, 2) of [n_correct, n_items]: summed across ranks under ddp
-        tallies = torch.zeros(len(self.core_encoded), 2, device=device)
-        for t, encoded in enumerate(self.core_encoded):
-            n_items = len(encoded.item_indices)
-            self.core_loader.load(encoded)
-            n_seqs = len(self.core_loader.seq_lens)
+    tallies = tallies.tolist()
+    core_metrics = {
+        encoded.task.label: n_correct / max(n_total, 1)
+        for encoded, (n_correct, n_total) in zip(core_encoded, tallies)
+    }
 
-            # the last bucket collects padding and is never read as a prompt
-            sums = torch.zeros(n_seqs + 1, dtype=torch.float32, device=device)
-            counts = torch.zeros(n_seqs + 1, dtype=torch.float32, device=device)
-            misses = torch.zeros(n_seqs + 1, dtype=torch.float32, device=device)
-
-            while True:
-                # the loader writes the pinned buffers a prior H2D may still read
-                batch.wait()
-                if not self.core_loader.next(batch.input, batch.target, batch.doc_ids):
-                    break
-
-                input_gpu, target_gpu, doc_ids_gpu = batch.to(device)
-                logits = self.forward(input_gpu, doc_ids_gpu).view(-1, vocab_size)
-
-                loss = F.cross_entropy(
-                    logits,
-                    target_gpu,
-                    ignore_index=vocab_size,
-                    reduction="none",
-                )
-                valid = (target_gpu != vocab_size).float()
-                ids = doc_ids_gpu.view(-1)
-                seg = torch.where(ids < 0, n_seqs, ids)
-
-                sums.scatter_add_(0, seg, loss.float())
-                counts.scatter_add_(0, seg, valid)
-                misses.scatter_add_(
-                    0, seg, (logits.argmax(-1) != target_gpu).float() * valid
-                )
-
-            if encoded.gold is None:
-                correct = misses[:n_seqs] == 0
-            else:
-                mean = (sums[:n_seqs] / counts[:n_seqs]).view(n_items, -1)
-                correct = mean.argmin(-1) == encoded.gold
-
-            tallies[t, 0] = correct.float().sum()
-            tallies[t, 1] = n_items
-
-        tallies = tallies.tolist()
-        return {
-            encoded.task.label: n_correct / max(n_total, 1)
-            for encoded, (n_correct, n_total) in zip(self.core_encoded, tallies)
-        }
+    model.train(was_training)
+    return core_metrics
 
 
 @dataclasses.dataclass(frozen=True)
@@ -313,174 +255,170 @@ class GPTTrainConfig:
     eval_bpb_steps: int
 
 
-@typing.final
-class GPTTrainer:
-    def __init__(
-        self,
-        config: GPTTrainConfig,
-        model_config: GPTConfig,
-        tokenizer: dtok.bpe.Tokenizer,
-        model: GPT,
-        compiled_model: typing.Callable[..., torch.Tensor],
-        create_mask: typing.Callable[..., BlockMask],
-    ) -> None:
-        self.config = config
-        self.model_config = model_config
+def train(
+    config: GPTTrainConfig,
+    model_config: GPTConfig,
+    tokenizer: dtok.bpe.Tokenizer,
+    model: GPT,
+    compiled_model: typing.Callable[..., torch.Tensor],
+    create_mask: typing.Callable[..., BlockMask],
+) -> tuple[int, int]:
+    save_path = pathlib.Path(config.save_path)
+    save_path.mkdir(parents=True, exist_ok=True)
 
-        self.tokenizer = tokenizer
+    batch = PinnedBatch(config.n_batch, model_config.max_context_len)
 
-        self.train_loader = dtok.bpe.BFDLoader(
-            dataset_path=config.dataset_path,
-            tokenizer=self.tokenizer,
-            shard_range=config.train_shard_range,
-            buffer_cap=config.loader_buffer_cap,
-            n_batch=config.n_batch,
-            max_context_len=model_config.max_context_len,
-        )
+    start_step = 0
+    epoch = 0
+    total_input_bytes = 0
+    train_loader = dtok.bpe.BFDLoader(
+        dataset_path=config.dataset_path,
+        tokenizer=tokenizer,
+        shard_range=config.train_shard_range,
+        buffer_cap=config.loader_buffer_cap,
+        n_batch=config.n_batch,
+        max_context_len=model_config.max_context_len,
+    )
+    eval_loader = dtok.bpe.BFDLoader(
+        dataset_path=config.dataset_path,
+        tokenizer=tokenizer,
+        shard_range=config.eval_shard_range,
+        buffer_cap=config.loader_buffer_cap,
+        n_batch=config.n_batch,
+        max_context_len=model_config.max_context_len,
+    )
+    state_path = save_path / "state.json"
+    if state_path.exists():
+        with open(state_path, "r", encoding="utf-8") as file:
+            state = json.load(file)
+        start_step = state["step"]
+        epoch = state["epoch"]
+        total_input_bytes = state["total_input_bytes"]
+        train_loader.load_state(tuple(state["train_loader"]))
+        eval_loader.load_state(tuple(state["eval_loader"]))
 
-        self.model = model
-        self.compiled_model = compiled_model
-        self.create_mask = create_mask
-
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(), lr=config.learning_rate
-        )
-
-        self.batch = PinnedBatch(config.n_batch, model_config.max_context_len)
-
-        eval_config = GPTEvalConfig(
-            n_batch=config.n_batch,
-            dataset_path=config.dataset_path,
-            eval_shard_range=config.eval_shard_range,
-            loader_buffer_cap=config.loader_buffer_cap,
-            core_eval_path=config.core_eval_path,
-            core_max_items=config.eval_core_max_items,
-            core_seed=config.eval_core_seed,
-        )
-
-        # shares the compiled model: same batch size, so no new graph
-        self.evaluator = GPTEvaluator(
-            model=self.model,
-            model_config=model_config,
-            config=eval_config,
-            tokenizer=self.tokenizer,
-            compiled_model=self.compiled_model,
-            create_mask=create_mask,
-        )
-
-        # the last finished optimizer step
-        self.step = 0
-        # full passes over the train shards before the current one
-        self.epoch = 0
-        self.total_input_bytes = 0
-
-    def save_state(self):
-        root_path = pathlib.Path(self.config.save_path)
-        root_path.mkdir(parents=True, exist_ok=True)
-
-        torch.save(self.model.state_dict(), root_path / "model.pt")
-        torch.save(self.optimizer.state_dict(), root_path / "optim.pt")
-
-        state_path = root_path / "state.json"
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(state_path, "w", encoding="utf-8") as file:
-            state = {
-                "step": self.step,
-                "epoch": self.epoch,
-                "total_input_bytes": self.total_input_bytes,
-                "train_loader": self.train_loader.state(),
-                "eval_loader": self.evaluator.state(),
-            }
-            json.dump(state, file, indent=4)
-
-    def load_state(self):
-        root_path = pathlib.Path(self.config.save_path)
-
-        model_weights = torch.load(
-            root_path / "model.pt",
-            map_location=self.model_config.device,
-            weights_only=True,
-        )
-        self.model.load_state_dict(model_weights)
-
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
+    optim_path = save_path / "optim.pt"
+    if optim_path.exists():
         optim_state = torch.load(
-            root_path / "optim.pt",
-            map_location=self.model_config.device,
+            save_path / "optim.pt",
+            map_location=model_config.device,
             weights_only=True,
         )
+
         # adamw keeps its scalar step counts on cpu, the rest stays on device
         for param_state in optim_state["state"].values():
             param_state["step"] = param_state["step"].cpu()
-        self.optimizer.load_state_dict(optim_state)
+        optimizer.load_state_dict(optim_state)
 
-        with open(root_path / "state.json", "r", encoding="utf-8") as file:
-            state = json.load(file)
-        self.step = state["step"]
-        self.epoch = state["epoch"]
-        self.total_input_bytes = state["total_input_bytes"]
-        self.train_loader.load_state(tuple(state["train_loader"]))
-        self.evaluator.load_state(tuple(state["eval_loader"]))
+        del optim_state
 
-    def train(self):
-        for step in range(self.step + 1, self.config.train_steps + 1):
-            for _ in range(self.config.grad_accum_every):
-                self.batch.wait()
-                n_tokens, n_input_bytes, _ = self.train_loader.next(
-                    self.batch.input, self.batch.target, self.batch.doc_ids
+    encoded_tasks = [
+        dtron.core_eval.encode_task(
+            task=task,
+            seed=config.eval_core_seed,
+            max_items=config.eval_core_max_items,
+            tokenizer=tokenizer,
+            max_context_len=model_config.max_context_len,
+            device=model_config.device,
+            rank=0,
+            world_size=1,
+        )
+        for task in dtron.core_eval.load_tasks(config.core_eval_path)
+    ]
+    core_loader = dtron.core_eval.TaskLoader(
+        config.n_batch, model_config.max_context_len, model_config.vocab_size
+    )
+
+    model.train()
+    for opt_step in range(start_step + 1, config.train_steps + 1):
+        for _ in range(config.grad_accum_every):
+            batch.wait()
+            n_tokens, n_input_bytes, _ = train_loader.next(
+                batch.input, batch.target, batch.doc_ids
+            )
+
+            # the shards are spent: an all padding batch has no loss to
+            # train on, so start the next epoch
+            if n_tokens == 0:
+                train_loader.reset()
+                epoch += 1
+                _, n_input_bytes, _ = train_loader.next(
+                    batch.input, batch.target, batch.doc_ids
+                )
+            total_input_bytes += n_input_bytes
+
+            input_gpu, target_gpu, doc_ids_gpu = batch.to(model_config.device)
+
+            window_mask, full_mask = make_masks(
+                doc_ids_gpu, model_config.window_size, create_mask
+            )
+
+            logits = compiled_model(input_gpu, window_mask, full_mask)
+            loss = F.cross_entropy(
+                logits.view(-1, model_config.vocab_size),
+                target_gpu,
+                ignore_index=model_config.vocab_size,
+            )
+            # scaled so the summed gradient is the mean over the micro batches
+            (loss / config.grad_accum_every).backward()
+
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        if opt_step % config.eval_bpb_every == 0:
+            bpb = eval_bpb(
+                model_config,
+                model,
+                compiled_model,
+                create_mask,
+                batch,
+                config.eval_bpb_steps,
+                eval_loader,
+            )
+
+            record = {
+                "step": opt_step,
+                "total_input_bytes": total_input_bytes,
+                "bpb": bpb,
+            }
+            with open(save_path / "bpb.jsonl", "a") as f:
+                f.write(json.dumps(record) + "\n")
+
+        if opt_step % config.eval_core_every == 0:
+            core = eval_core(
+                model_config,
+                model,
+                compiled_model,
+                create_mask,
+                batch,
+                encoded_tasks,
+                core_loader,
+            )
+            record = {
+                "step": opt_step,
+                "total_input_bytes": total_input_bytes,
+                "core": core,
+            }
+            with open(save_path / "core.jsonl", "a") as f:
+                f.write(json.dumps(record) + "\n")
+
+        if opt_step % config.save_every == 0:
+            torch.save(model.state_dict(), save_path / "model.pt")
+            torch.save(optimizer.state_dict(), save_path / "optim.pt")
+            with open(save_path / "state.json", "w", encoding="utf-8") as file:
+                json.dump(
+                    {
+                        "step": opt_step,
+                        "epoch": epoch,
+                        "total_input_bytes": total_input_bytes,
+                        "train_loader": train_loader.state(),
+                        "eval_loader": eval_loader.state(),
+                    },
+                    file,
                 )
 
-                # the shards are spent: an all padding batch has no loss to
-                # train on, so start the next epoch
-                if n_tokens == 0:
-                    self.train_loader.reset()
-                    self.epoch += 1
-                    _, n_input_bytes, _ = self.train_loader.next(
-                        self.batch.input, self.batch.target, self.batch.doc_ids
-                    )
-                self.total_input_bytes += n_input_bytes
-
-                input_gpu, target_gpu, doc_ids_gpu = self.batch.to(
-                    self.model_config.device
-                )
-
-                window_mask, full_mask = make_masks(
-                    doc_ids_gpu, self.model_config.window_size, self.create_mask
-                )
-
-                logits = self.compiled_model(input_gpu, window_mask, full_mask)
-                loss = F.cross_entropy(
-                    logits.view(-1, self.model_config.vocab_size),
-                    target_gpu,
-                    ignore_index=self.model_config.vocab_size,
-                )
-                # scaled so the summed gradient is the mean over the micro batches
-                (loss / self.config.grad_accum_every).backward()
-
-            self.optimizer.step()
-            self.optimizer.zero_grad(set_to_none=True)
-            self.step = step
-
-            if step % self.config.eval_bpb_every == 0:
-                bpb = self.evaluator.eval_bpb(self.batch, self.config.eval_bpb_steps)
-                self.log_metric("bpb", bpb)
-
-            if step % self.config.eval_core_every == 0:
-                core = self.evaluator.eval_core(self.batch)
-                self.log_metric("core", core)
-
-            if step % self.config.save_every == 0:
-                self.save_state()
-
-    def log_metric(self, name: str, value: float | dict[str, float]):
-        record = {
-            "step": self.step,
-            "total_input_bytes": self.total_input_bytes,
-            name: value,
-        }
-        path = pathlib.Path(self.config.save_path) / f"{name}.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+    return max(start_step, config.train_steps), total_input_bytes
 
 
 @dataclasses.dataclass(frozen=True)

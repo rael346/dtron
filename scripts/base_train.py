@@ -1,11 +1,14 @@
 import gc
 import json
+import os
 import pathlib
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import dtok.bpe
 import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
+import dtron.core_eval
 import dtron.gpt
 
 
@@ -39,7 +42,7 @@ def main():
     )
 
     train_config = dtron.gpt.GPTTrainConfig(
-        save_path="./experiments/base2",
+        save_path="./experiments/base",
         save_every=128,
         dataset_path="./dataset/pretrain",
         train_shard_range=(0, 12),
@@ -69,10 +72,20 @@ def main():
     torch_rng.manual_seed(0)
     model.init_weights(torch_rng)
 
+    model_path = pathlib.Path(train_config.save_path) / "model.pt"
+    if model_path.exists():
+        model_weights = torch.load(
+            model_path,
+            map_location=model_config.device,
+            weights_only=True,
+        )
+        model.load_state_dict(model_weights, strict=True, assign=True)
+        del model_weights
+
     compiled_model = torch.compile(model, dynamic=False, fullgraph=True)
     create_mask = torch.compile(create_block_mask)
 
-    trainer = dtron.gpt.GPTTrainer(
+    step, total_input_bytes = dtron.gpt.train(
         train_config,
         model_config,
         tokenizer,
@@ -80,48 +93,60 @@ def main():
         compiled_model,
         create_mask,
     )
-    if pathlib.Path(train_config.save_path).exists():
-        trainer.load_state()
-    trainer.train()
-    step, total_input_bytes = trainer.step, trainer.total_input_bytes
 
-    del trainer
     gc.collect()
     torch.cuda.empty_cache()
 
-    eval_config = dtron.gpt.GPTEvalConfig(
-        n_batch=32,
-        dataset_path="./dataset/pretrain",
-        eval_shard_range=(12, 14),
-        loader_buffer_cap=1024,
-        core_eval_path="./dataset/eval",
-        core_max_items=-1,
-        core_seed=train_config.eval_core_seed,
-    )
-
-    evaluator = dtron.gpt.GPTEvaluator(
-        model=model,
-        model_config=model_config,
-        config=eval_config,
+    eval_batch = dtron.gpt.PinnedBatch(32, model_config.max_context_len)
+    eval_loader = dtok.bpe.BFDLoader(
+        dataset_path=train_config.dataset_path,
         tokenizer=tokenizer,
-        compiled_model=compiled_model,
-        create_mask=create_mask,
+        shard_range=train_config.eval_shard_range,
+        buffer_cap=train_config.loader_buffer_cap,
+        n_batch=32,
+        max_context_len=model_config.max_context_len,
     )
-
-    eval_batch = dtron.gpt.PinnedBatch(
-        eval_config.n_batch, model_config.max_context_len
+    encoded_tasks = [
+        dtron.core_eval.encode_task(
+            task=task,
+            seed=train_config.eval_core_seed,
+            max_items=-1,
+            tokenizer=tokenizer,
+            max_context_len=model_config.max_context_len,
+            device=model_config.device,
+            rank=0,
+            world_size=1,
+        )
+        for task in dtron.core_eval.load_tasks(train_config.core_eval_path)
+    ]
+    core_loader = dtron.core_eval.TaskLoader(
+        32, model_config.max_context_len, model_config.vocab_size
     )
-
-    bpb = evaluator.eval_bpb(eval_batch, None)
-    core = evaluator.eval_core(eval_batch)
+    bpb = dtron.gpt.eval_bpb(
+        model_config,
+        model,
+        compiled_model,
+        create_mask,
+        eval_batch,
+        None,
+        eval_loader,
+    )
+    core = dtron.gpt.eval_core(
+        model_config,
+        model,
+        compiled_model,
+        create_mask,
+        eval_batch,
+        encoded_tasks,
+        core_loader,
+    )
     record = {
         "step": step,
         "total_input_bytes": total_input_bytes,
-        "pbp_full": bpb,
-        "core_full": core,
+        "bpb": bpb,
+        "core": core,
     }
     path = pathlib.Path(train_config.save_path) / "full_eval.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
         f.write(json.dumps(record) + "\n")
 

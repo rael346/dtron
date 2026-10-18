@@ -304,18 +304,6 @@ def crop_prompts(
         assert prefix_len - num_to_crop >= 1, "start index is being cropped"
 
 
-def select_items(
-    n_total: int, max_items: int, seed: int, label: str, rank: int, world_size: int
-) -> list[int]:
-    """The rank's contiguous share of a seeded random subset of max_items items
-    (-1 for all), so the evaluated items can be recovered from the seed."""
-    rng = random.Random(f"{seed}:{label}")
-    k = n_total if max_items == -1 else min(max_items, n_total)
-    # kept in sampled order: a contiguous share is still a random sample
-    subset = rng.sample(range(n_total), k)
-    return subset[k * rank // world_size : k * (rank + 1) // world_size]
-
-
 @dataclasses.dataclass
 class EncodedTask:
     task: Task
@@ -337,17 +325,23 @@ class EncodedTask:
 
 def encode_task(
     task: Task,
-    item_indices: list[int],
     seed: int,
+    max_items: int,
     tokenizer: dtok.bpe.Tokenizer,
     max_context_len: int,
     device: str,
+    rank: int,
+    world_size: int,
 ) -> EncodedTask:
+    rng = random.Random(f"{seed}:{task.label}")
+    k = len(task.items) if max_items == -1 else min(max_items, len(task.items))
+    # kept in sampled order: a contiguous share is still a random sample
+    subset = rng.sample(range(len(task.items)), k)
+    item_indices = subset[k * rank // world_size : k * (rank + 1) // world_size]
+
     seqs, prefix_lens = task.to_seqs(tokenizer, item_indices, seed)
 
-    assert all(
-        0 < prefix_len < len(seq) for prefix_len, seq in zip(prefix_lens, seqs)
-    )
+    assert all(0 < prefix_len < len(seq) for prefix_len, seq in zip(prefix_lens, seqs))
 
     crop_prompts(seqs, prefix_lens, max_context_len)
 
@@ -360,9 +354,7 @@ def encode_task(
         case "schema":
             n_per_item = task.n_options
     if task.type != "LM":
-        gold = torch.tensor(
-            [task.items[i].gold for i in item_indices], device=device
-        )
+        gold = torch.tensor([task.items[i].gold for i in item_indices], device=device)
 
     return EncodedTask(
         task=task,
