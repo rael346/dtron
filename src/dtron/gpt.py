@@ -17,6 +17,7 @@ from torch.nn.attention.flex_attention import (
 )
 
 import dtron.core_eval
+import dtron.dataloader
 
 
 @typing.final
@@ -28,7 +29,7 @@ class PinnedBatch:
             n_batch, max_context_len, dtype=torch.int32, pin_memory=True
         )
         self.target = torch.empty(
-            n_batch * max_context_len, dtype=torch.int64, pin_memory=True
+            n_batch, max_context_len, dtype=torch.int64, pin_memory=True
         )
         self.doc_ids = torch.empty(
             n_batch, max_context_len, dtype=torch.int64, pin_memory=True
@@ -86,19 +87,6 @@ def make_masks(
     return window, full
 
 
-@dataclasses.dataclass(frozen=True)
-class GPTEvalConfig:
-    n_batch: int
-    dataset_path: str
-    eval_shard_range: tuple[int, int]
-    loader_buffer_cap: int
-    core_eval_path: str
-
-    # -1 for every item of every task
-    core_max_items: int
-    core_seed: int
-
-
 @torch.no_grad()
 def eval_bpb(
     model_config: GPTConfig,
@@ -107,7 +95,7 @@ def eval_bpb(
     create_mask: typing.Callable[..., BlockMask],
     batch: PinnedBatch,
     n_steps: int | None,
-    loader: dtok.bpe.BFDLoader,
+    loader: dtron.dataloader.BFDLoader,
 ) -> float:
     was_training = model.training
     model.eval()
@@ -128,6 +116,7 @@ def eval_bpb(
         total_bytes += n_bytes
 
         input_gpu, target_gpu, doc_ids_gpu = batch.to(model_config.device)
+        target_gpu = target_gpu.view(-1)
         window_mask, full_mask = make_masks(
             doc_ids_gpu, model_config.window_size, create_mask
         )
@@ -186,6 +175,7 @@ def eval_core(
                 break
 
             input_gpu, target_gpu, doc_ids_gpu = batch.to(model_config.device)
+            target_gpu = target_gpu.view(-1)
             window_mask, full_mask = make_masks(
                 doc_ids_gpu, model_config.window_size, create_mask
             )
@@ -236,7 +226,6 @@ class GPTTrainConfig:
     dataset_path: str
     train_shard_range: tuple[int, int]
     eval_shard_range: tuple[int, int]
-    loader_buffer_cap: int
     n_batch: int
 
     learning_rate: float
@@ -271,19 +260,17 @@ def train(
     start_step = 0
     epoch = 0
     total_input_bytes = 0
-    train_loader = dtok.bpe.BFDLoader(
+    train_loader = dtron.dataloader.BFDLoader(
         dataset_path=config.dataset_path,
         tokenizer=tokenizer,
         shard_range=config.train_shard_range,
-        buffer_cap=config.loader_buffer_cap,
         n_batch=config.n_batch,
         max_context_len=model_config.max_context_len,
     )
-    eval_loader = dtok.bpe.BFDLoader(
+    eval_loader = dtron.dataloader.BFDLoader(
         dataset_path=config.dataset_path,
         tokenizer=tokenizer,
         shard_range=config.eval_shard_range,
-        buffer_cap=config.loader_buffer_cap,
         n_batch=config.n_batch,
         max_context_len=model_config.max_context_len,
     )
@@ -357,7 +344,7 @@ def train(
             logits = compiled_model(input_gpu, window_mask, full_mask)
             loss = F.cross_entropy(
                 logits.view(-1, model_config.vocab_size),
-                target_gpu,
+                target_gpu.view(-1),
                 ignore_index=model_config.vocab_size,
             )
             # scaled so the summed gradient is the mean over the micro batches

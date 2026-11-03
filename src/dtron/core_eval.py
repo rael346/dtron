@@ -425,8 +425,7 @@ class TaskLoader:
 
             input[best_idx, s : s + seq_len] = seq
             doc_ids[best_idx, s : s + seq_len] = self.seq_idx
-            at = best_idx * self.max_context_len + s
-            target[at + prefix_len - 1 : at + seq_len - 1] = seq[prefix_len:]
+            target[best_idx, s + prefix_len - 1 : s + seq_len - 1] = seq[prefix_len:]
 
             self.batch_cap[best_idx] -= seq_len
             self.tensor_idx += seq_len

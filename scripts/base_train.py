@@ -9,6 +9,7 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
 import dtron.core_eval
+import dtron.dataloader
 import dtron.gpt
 
 
@@ -47,7 +48,6 @@ def main():
         dataset_path="./dataset/pretrain",
         train_shard_range=(0, 12),
         eval_shard_range=(12, 14),
-        loader_buffer_cap=1024,
         n_batch=8,
         learning_rate=0.001,
         train_steps=512,
@@ -98,11 +98,10 @@ def main():
     torch.cuda.empty_cache()
 
     eval_batch = dtron.gpt.PinnedBatch(32, model_config.max_context_len)
-    eval_loader = dtok.bpe.BFDLoader(
+    eval_loader = dtron.dataloader.BFDLoader(
         dataset_path=train_config.dataset_path,
         tokenizer=tokenizer,
         shard_range=train_config.eval_shard_range,
-        buffer_cap=train_config.loader_buffer_cap,
         n_batch=32,
         max_context_len=model_config.max_context_len,
     )
