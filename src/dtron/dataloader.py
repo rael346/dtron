@@ -1,4 +1,4 @@
-"""A python port of dtok.bpe.BFDLoader, kept alongside it for comparison."""
+"""A best fit decreasing loader that packs tokenized documents into batches."""
 
 import dataclasses
 import pathlib
@@ -28,8 +28,8 @@ class Doc:
 
 @typing.final
 class BFDLoader:
-    """Best fit decreasing packing over a shard range, as dtok.bpe.BFDLoader,
-    buffering one parquet row group at a time.
+    """Best fit decreasing packing over a shard range, buffering one parquet
+    row group at a time.
     """
 
     def __init__(
