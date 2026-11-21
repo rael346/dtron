@@ -1,7 +1,10 @@
+import dataclasses
 import gc
 import json
 import os
 import pathlib
+import re
+import typing
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import dtok.bpe
@@ -9,8 +12,8 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
 import dtron.core_eval
-import dtron.dataloader
 import dtron.gpt
+import dtron.loader
 
 
 def load_tokenizer(
@@ -27,6 +30,163 @@ def load_tokenizer(
     return dtok.bpe.Tokenizer(merges, n_threads=n_threads)
 
 
+def fineweb(row: dict[str, typing.Any]) -> str:
+    return row["text"]
+
+
+def mmlu(row: dict[str, typing.Any]) -> str:
+    letters = ("A", "B", "C", "D")
+    question = row["question"]  # the question text
+    choices = row["choices"]  # the text of each choice
+    answer = row["answer"]  # index of the answer, e.g. 0,1,2,3 (for A,B,C,D)
+    subject = row["subject"]  # e.g. "college_biology", "college_chemistry", etc.
+
+    choices_prompt = "\n".join(
+        f"- {choice}={letter}" for choice, letter in zip(choices, letters)
+    )
+
+    return (
+        "<|user_start|>"
+        f"Multiple Choice question: {question}\n"
+        f"{choices_prompt}\n"
+        "Respond only with the letter of the correct answer."
+        "<|user_end|>"
+        "<|assistant_start|>"
+        f"{letters[answer]}"
+        "<|assistant_end|>"
+    )
+
+
+def gsm8k(row: dict[str, typing.Any]) -> str:
+    question = row["question"]
+    answer = row["answer"]
+    assistant_message: list[str] = []
+    parts = re.split(r"(<<[^>]+>>)", answer)
+    for part in parts:
+        if part.startswith("<<") and part.endswith(">>"):
+            # This is a calculator tool call
+            inner = part[2:-2]  # Remove << >>
+            # Split on = to get expression and result
+            if "=" in inner:
+                expr, result = inner.rsplit("=", 1)
+            else:
+                expr, result = inner, ""
+            assistant_message.append("")
+
+            assistant_message.append("<|python_start|>")
+            assistant_message.append(expr)
+            assistant_message.append("<|python_end|>")
+
+            assistant_message.append("<|output_start|>")
+            assistant_message.append(result)
+            assistant_message.append("<|output_end|>")
+        else:
+            # Regular text in between tool calls
+            assistant_message.append(part)
+
+    return (
+        f"<|user_start|>{question}<|user_end|>"
+        f"<|assistant_start|>{''.join(assistant_message)}<|assistant_end|>"
+    )
+
+
+def smoltalk(row: dict[str, typing.Any]) -> str:
+    messages = row["messages"]
+
+    prompt: list[str] = []
+    for message in messages:
+        content = message["content"]
+        role = message["role"]
+
+        if role == "system":
+            prompt.append("<|system_start|>")
+            prompt.append(content)
+            prompt.append("<|system_end|>")
+
+        elif role == "assistant":
+            prompt.append("<|assistant_start|>")
+            prompt.append(content)
+            prompt.append("<|assistant_end|>")
+
+        elif role == "user":
+            prompt.append("<|user_start|>")
+            prompt.append(content)
+            prompt.append("<|user_end|>")
+
+        else:
+            raise ValueError(f"smoltalk unknown role {role}")
+
+    return "".join(prompt)
+
+
+def full_eval(
+    config: dtron.gpt.GPTTrainConfig,
+    model_config: dtron.gpt.GPTConfig,
+    tokenizer: dtok.bpe.Tokenizer,
+    model: dtron.gpt.GPT,
+    compiled_model: typing.Callable[..., torch.Tensor],
+    create_mask: typing.Callable[..., typing.Any],
+    step: int,
+    total_input_bytes: int,
+):
+    """bpb over the whole of config's eval datasets and CORE over every item,
+    appended to full_eval.jsonl in config's save path."""
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    eval_batch = dtron.gpt.PinnedBatch(32, model_config.max_context_len)
+    eval_loader = dtron.loader.BFDLoader(
+        dataset_path=config.dataset_path,
+        tokenizer=tokenizer,
+        datasets=config.eval_datasets,
+        n_batch=32,
+        max_context_len=model_config.max_context_len,
+    )
+    encoded_tasks = [
+        dtron.core_eval.encode_task(
+            task=task,
+            seed=config.eval_core_seed,
+            max_items=-1,
+            tokenizer=tokenizer,
+            max_context_len=model_config.max_context_len,
+            device=model_config.device,
+            rank=0,
+            world_size=1,
+        )
+        for task in dtron.core_eval.load_tasks(config.core_eval_path)
+    ]
+    core_loader = dtron.core_eval.TaskLoader(
+        32, model_config.max_context_len, model_config.vocab_size
+    )
+    bpb = dtron.gpt.eval_bpb(
+        model_config,
+        model,
+        compiled_model,
+        create_mask,
+        eval_batch,
+        None,
+        eval_loader,
+    )
+    core = dtron.gpt.eval_core(
+        model_config,
+        model,
+        compiled_model,
+        create_mask,
+        eval_batch,
+        encoded_tasks,
+        core_loader,
+    )
+    record = {
+        "step": step,
+        "total_input_bytes": total_input_bytes,
+        "bpb": bpb,
+        "core": core,
+    }
+    path = pathlib.Path(config.save_path) / "full_eval.jsonl"
+    with open(path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
 def main():
     model_config = dtron.gpt.GPTConfig(
         max_context_len=2048,
@@ -41,13 +201,33 @@ def main():
         device="cuda",
         dtype=torch.bfloat16,
     )
+    pretrain_train = [
+        dtron.loader.Dataset(
+            repo_id="karpathy/fineweb-edu-100b-shuffle",
+            subset="default",
+            split="train",
+            shard_range=(0, 12),
+            preprocess=fineweb,
+            special=False,
+        )
+    ]
+    pretrain_eval = [
+        dtron.loader.Dataset(
+            repo_id="karpathy/fineweb-edu-100b-shuffle",
+            subset="default",
+            split="train",
+            shard_range=(12, 14),
+            preprocess=fineweb,
+            special=False,
+        )
+    ]
 
     train_config = dtron.gpt.GPTTrainConfig(
         save_path="./experiments/base",
         save_every=128,
-        dataset_path="./dataset/pretrain",
-        train_shard_range=(0, 12),
-        eval_shard_range=(12, 14),
+        dataset_path="./dataset",
+        train_datasets=pretrain_train,
+        eval_datasets=pretrain_eval,
         n_batch=8,
         learning_rate=0.001,
         train_steps=512,
@@ -94,60 +274,107 @@ def main():
         create_mask,
     )
 
-    gc.collect()
-    torch.cuda.empty_cache()
+    full_eval(
+        train_config,
+        model_config,
+        tokenizer,
+        model,
+        compiled_model,
+        create_mask,
+        step,
+        total_input_bytes,
+    )
 
-    eval_batch = dtron.gpt.PinnedBatch(32, model_config.max_context_len)
-    eval_loader = dtron.dataloader.BFDLoader(
-        dataset_path=train_config.dataset_path,
-        tokenizer=tokenizer,
-        shard_range=train_config.eval_shard_range,
-        n_batch=32,
-        max_context_len=model_config.max_context_len,
-    )
-    encoded_tasks = [
-        dtron.core_eval.encode_task(
-            task=task,
-            seed=train_config.eval_core_seed,
-            max_items=-1,
-            tokenizer=tokenizer,
-            max_context_len=model_config.max_context_len,
-            device=model_config.device,
-            rank=0,
-            world_size=1,
-        )
-        for task in dtron.core_eval.load_tasks(train_config.core_eval_path)
+    finetune_train = [
+        dtron.loader.Dataset(
+            repo_id="openai/gsm8k",
+            subset="main",
+            split="train",
+            shard_range=(0, 1),
+            preprocess=gsm8k,
+            special=True,
+        ),
+        dtron.loader.Dataset(
+            repo_id="cais/mmlu",
+            subset="all",
+            split="auxiliary_train",
+            shard_range=(0, 1),
+            preprocess=mmlu,
+            special=True,
+        ),
+        dtron.loader.Dataset(
+            repo_id="HuggingFaceTB/smol-smoltalk",
+            subset="default",
+            split="train",
+            shard_range=(0, 4),
+            preprocess=smoltalk,
+            special=True,
+        ),
     ]
-    core_loader = dtron.core_eval.TaskLoader(
-        32, model_config.max_context_len, model_config.vocab_size
+
+    finetune_test = [
+        dtron.loader.Dataset(
+            repo_id="openai/gsm8k",
+            subset="main",
+            split="test",
+            shard_range=(0, 1),
+            preprocess=gsm8k,
+            special=True,
+        ),
+        dtron.loader.Dataset(
+            repo_id="cais/mmlu",
+            subset="all",
+            split="test",
+            shard_range=(0, 1),
+            preprocess=mmlu,
+            special=True,
+        ),
+        dtron.loader.Dataset(
+            repo_id="HuggingFaceTB/smol-smoltalk",
+            subset="default",
+            split="test",
+            shard_range=(0, 1),
+            preprocess=smoltalk,
+            special=True,
+        ),
+    ]
+
+    # finetune the pretrained model with the same setup, saving to its own
+    # path so a resume picks up the finetune state rather than the pretrain one
+    finetune_config = dataclasses.replace(
+        train_config,
+        save_path="./experiments/finetune",
+        train_datasets=finetune_train,
+        eval_datasets=finetune_test,
     )
-    bpb = dtron.gpt.eval_bpb(
+    finetune_model_path = pathlib.Path(finetune_config.save_path) / "model.pt"
+    if finetune_model_path.exists():
+        model_weights = torch.load(
+            finetune_model_path,
+            map_location=model_config.device,
+            weights_only=True,
+        )
+        model.load_state_dict(model_weights, strict=True, assign=True)
+        del model_weights
+
+    step, total_input_bytes = dtron.gpt.train(
+        finetune_config,
         model_config,
+        tokenizer,
         model,
         compiled_model,
         create_mask,
-        eval_batch,
-        None,
-        eval_loader,
     )
-    core = dtron.gpt.eval_core(
+    full_eval(
+        finetune_config,
         model_config,
+        tokenizer,
         model,
         compiled_model,
         create_mask,
-        eval_batch,
-        encoded_tasks,
-        core_loader,
+        step,
+        total_input_bytes,
     )
-    record = {
-        "step": step,
-        "total_input_bytes": total_input_bytes,
-        "bpb": bpb,
-        "core": core,
-    }
-    path = pathlib.Path(train_config.save_path) / "full_eval.jsonl"
-    with open(path, "a") as f:
-        f.write(json.dumps(record) + "\n")
 
 
 if __name__ == "__main__":

@@ -334,10 +334,12 @@ std::vector<std::pair<Token, Token>> train_from_chunks(
 static constexpr ctll::fixed_string SPLIT_PATTERN{DTOK_SPLIT_PATTERN};
 static constexpr std::string_view SPLIT_PATTERN_SRC{DTOK_SPLIT_PATTERN};
 
-static constexpr std::array<std::string_view, 9> SPECIALS{
+static constexpr std::array<std::string_view, 11> SPECIALS{
   "<|eos|>",
 
   // finetune specific tokens
+  "<|system_start|>", // user messages
+  "<|system_end|>",
   "<|user_start|>", // user messages
   "<|user_end|>",
   "<|assistant_start|>", // assistant messages
@@ -484,7 +486,7 @@ void _encode_chunk(
   out.resize(start + size);
 }
 
-/// Encodes text with the specials left as ordinary text, so `<|bos|>` comes
+/// Encodes text with the specials left as ordinary text, so `<|eos|>` comes
 /// back as the bytes that spell it rather than as its token id. This is the
 /// pretraining path, where the specials are inserted by the caller.
 std::vector<Token>
@@ -588,57 +590,96 @@ std::vector<std::vector<Token>> encode_batch(
 /// fills out the input drops the last, which is only ever the final target.
 using CappedSize = std::tuple<size_t, size_t, size_t>;
 
-/// Encodes text into out, stopping as soon as out is full. Specials are left as
-/// ordinary bytes, as encode_no_special does: this is the pretraining path.
+/// Encodes text into out, stopping as soon as out is full. With special, text
+/// that spells a special token is encoded as its token id, as encode does;
+/// otherwise it is left as ordinary bytes, as encode_no_special does. The
+/// specials stand for none of the text, so they add no bytes.
 /// scratch belongs to the caller, so a whole batch allocates once per worker
 /// rather than once per chunk.
 CappedSize encode_capped(
   const Tokenizer& self,
   std::string_view text,
   std::span<Token> out,
-  std::vector<Token>& scratch
+  std::vector<Token>& scratch,
+  bool special
 ) {
   const auto* base = reinterpret_cast<const char8_t*>(text.data());
-  const std::u8string_view u8_text(base, text.size());
 
   size_t written = 0;
-  for (const auto match : ctre::search_all<SPLIT_PATTERN>(u8_text)) {
-    if (written == out.size()) break;
+  const auto encode_segment = [&](std::u8string_view segment) {
+    for (const auto match : ctre::search_all<SPLIT_PATTERN>(segment)) {
+      if (written == out.size()) break;
 
-    // utf8_iterator converts back to the byte pointer it is built on, so the
-    // match maps straight onto a view of the original utf-8 bytes
-    const size_t offset = static_cast<size_t>(match.begin() - base);
-    const size_t size = static_cast<size_t>(match.end() - match.begin());
+      // utf8_iterator converts back to the byte pointer it is built on, so the
+      // match maps straight onto a view of the original utf-8 bytes
+      const size_t offset = static_cast<size_t>(match.begin() - base);
+      const size_t size = static_cast<size_t>(match.end() - match.begin());
 
-    scratch.clear();
-    _encode_chunk(self, text.substr(offset, size), scratch);
+      scratch.clear();
+      _encode_chunk(self, text.substr(offset, size), scratch);
 
-    const size_t take = std::min(scratch.size(), out.size() - written);
-    std::copy_n(scratch.begin(), take, out.begin() + written);
-    written += take;
+      const size_t take = std::min(scratch.size(), out.size() - written);
+      std::copy_n(scratch.begin(), take, out.begin() + written);
+      written += take;
+    }
+  };
+
+  if (!special) {
+    encode_segment(std::u8string_view(base, text.size()));
+  } else {
+    size_t pos = 0;
+    while (written < out.size()) {
+      const std::u8string_view rest(base + pos, text.size() - pos);
+      const auto match = ctre::search<SPECIAL_PATTERN>(rest);
+      const size_t segment_end =
+        match ? static_cast<size_t>(match.begin() - base) : text.size();
+      encode_segment(std::u8string_view(base + pos, segment_end - pos));
+
+      if (!match || written == out.size()) break;
+
+      const size_t offset = static_cast<size_t>(match.begin() - base);
+      const size_t size = static_cast<size_t>(match.end() - match.begin());
+      const std::string_view matched = text.substr(offset, size);
+      for (size_t i = 0; i < SPECIALS.size(); i++) {
+        if (SPECIALS[i] == matched) {
+          out[written++] =
+            static_cast<Token>(256 + self.merge_table.size() + i);
+          break;
+        }
+      }
+
+      pos = static_cast<size_t>(match.end() - base);
+    }
   }
 
   if (written == 0) return {0, 0, 0};
 
+  // the specials sit past the end of byte_len
+  const auto byte_len = [&](Token token) -> size_t {
+    return static_cast<size_t>(token) < self.byte_len.size()
+           ? self.byte_len[token]
+           : 0;
+  };
+
   size_t n_bytes = 0;
   for (size_t i = 0; i < written; i++) {
-    n_bytes += self.byte_len[out[i]];
+    n_bytes += byte_len(out[i]);
   }
 
-  const size_t last =
-    written == out.size() ? self.byte_len[out[written - 1]] : 0;
-  return {written, n_bytes - last, n_bytes - self.byte_len[out[0]]};
+  const size_t last = written == out.size() ? byte_len(out[written - 1]) : 0;
+  return {written, n_bytes - last, n_bytes - byte_len(out[0])};
 }
 
 /// Encodes batch[i] into row i of out, cut off at the row length, and returns
 /// the CappedSize of each row. Rows past the batch are left as they are.
-/// Specials are left as ordinary bytes: this is the pretraining path.
+/// special is passed on to encode_capped.
 /// out holds the rows back to back, cap tokens each.
 std::vector<CappedSize> encode_batch_capped(
   const Tokenizer& self,
   std::span<const std::string_view> batch,
   std::span<Token> tokens,
-  size_t cap
+  size_t cap,
+  bool special
 ) {
   std::vector<CappedSize> sizes(batch.size());
 
@@ -647,8 +688,9 @@ std::vector<CappedSize> encode_batch_capped(
     std::vector<Token> scratch;
     for (size_t i = next.fetch_add(1); i < batch.size();
          i = next.fetch_add(1)) {
-      sizes[i] =
-        encode_capped(self, batch[i], tokens.subspan(i * cap, cap), scratch);
+      sizes[i] = encode_capped(
+        self, batch[i], tokens.subspan(i * cap, cap), scratch, special
+      );
     }
   };
 
@@ -673,7 +715,9 @@ Token get_special_token(const Tokenizer& self, std::string_view special) {
       return static_cast<Token>(256 + self.merge_table.size() + i);
     }
   }
-  throw std::invalid_argument(std::format("{} is not a special token", special));
+  throw std::invalid_argument(
+    std::format("{} is not a special token", special)
+  );
 }
 
 std::string decode(const Tokenizer& self, const std::vector<Token>& tokens) {
@@ -983,25 +1027,28 @@ NB_MODULE(bpe, m) {
       [](
         const Tokenizer& self,
         const std::vector<std::string_view>& batch,
-        nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> out
+        nb::ndarray<Token, nb::ndim<2>, nb::device::cpu, nb::c_contig> out,
+        bool special
       ) {
         return encode_batch_capped(
-          self, batch, std::span(out.data(), out.size()), out.shape(1)
+          self, batch, std::span(out.data(), out.size()), out.shape(1), special
         );
       },
       nb::sig(
-        "def encode_batch_capped(self, batch: list[str], out: torch.Tensor) "
-        "-> list[tuple[int, int, int]]"
+        "def encode_batch_capped(self, batch: list[str], out: torch.Tensor, "
+        "special: bool = False) -> list[tuple[int, int, int]]"
       ),
       "batch"_a,
       "out"_a,
+      "special"_a = false,
       nb::call_guard<nb::gil_scoped_release>(),
       "Encode batch[i] into row i of out, an int32 tensor of at least "
       "len(batch) rows, cut off at the row length. Returns the (tokens, "
       "input bytes, target bytes) of each row, the bytes being those a packed "
       "row stands for: the target drops the first token, and a full row's "
-      "input drops the last. The rest of a row is left as it was. Text that "
-      "spells a special token is encoded as ordinary bytes."
+      "input drops the last. The rest of a row is left as it was. With "
+      "special, text that spells a special token is encoded as its token id, "
+      "which adds no bytes; otherwise it is encoded as ordinary bytes."
     )
 
     .def(
@@ -1068,5 +1115,4 @@ NB_MODULE(bpe, m) {
       "replaced with U+FFFD as bytes.decode(\"utf-8\", errors=\"replace\") "
       "would."
     );
-
 }

@@ -2,7 +2,9 @@ import dataclasses
 import itertools
 import json
 import math
+import os
 import pathlib
+import signal
 import typing
 
 import dtok.bpe
@@ -17,7 +19,7 @@ from torch.nn.attention.flex_attention import (
 )
 
 import dtron.core_eval
-import dtron.dataloader
+import dtron.loader
 
 
 @typing.final
@@ -95,7 +97,7 @@ def eval_bpb(
     create_mask: typing.Callable[..., BlockMask],
     batch: PinnedBatch,
     n_steps: int | None,
-    loader: dtron.dataloader.BFDLoader,
+    loader: dtron.loader.BFDLoader,
 ) -> float:
     was_training = model.training
     model.eval()
@@ -224,8 +226,8 @@ class GPTTrainConfig:
     save_every: int
 
     dataset_path: str
-    train_shard_range: tuple[int, int]
-    eval_shard_range: tuple[int, int]
+    train_datasets: list[dtron.loader.Dataset]
+    eval_datasets: list[dtron.loader.Dataset]
     n_batch: int
 
     learning_rate: float
@@ -244,6 +246,56 @@ class GPTTrainConfig:
     eval_bpb_steps: int
 
 
+def save_checkpoint(
+    save_path: pathlib.Path,
+    model_state: dict[str, typing.Any],
+    optim_state: dict[str, typing.Any],
+    state: dict[str, typing.Any],
+):
+    """Save model.pt, optim.pt and state.json so a crash never leaves them
+    corrupt or out of step with each other.
+
+    Each is written to a .tmp file beside it and synced first, which is the
+    slow part and leaves the last save untouched if interrupted. The renames
+    then swap all three in with SIGINT held off, so ctrl C cannot land between
+    them; it is raised once they are done.
+    """
+    names = ["model.pt", "optim.pt", "state.json"]
+    tmps = [save_path / f"{name}.tmp" for name in names]
+
+    for tmp, obj in zip(tmps[:2], [model_state, optim_state]):
+        with open(tmp, "wb") as file:
+            torch.save(obj, file)
+            file.flush()
+            os.fsync(file.fileno())
+    with open(tmps[2], "w", encoding="utf-8") as file:
+        json.dump(state, file)
+        file.flush()
+        os.fsync(file.fileno())
+
+    interrupted = False
+
+    def defer(signum: int, frame: typing.Any):
+        nonlocal interrupted
+        interrupted = True
+
+    prev_handler = signal.signal(signal.SIGINT, defer)
+    try:
+        for tmp, name in zip(tmps, names):
+            os.replace(tmp, save_path / name)
+        # the renames themselves reach the disk once the directory is synced
+        dir_fd = os.open(save_path, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        signal.signal(signal.SIGINT, prev_handler)
+
+    if interrupted:
+        raise KeyboardInterrupt
+
+
 def train(
     config: GPTTrainConfig,
     model_config: GPTConfig,
@@ -260,17 +312,17 @@ def train(
     start_step = 0
     epoch = 0
     total_input_bytes = 0
-    train_loader = dtron.dataloader.BFDLoader(
+    train_loader = dtron.loader.BFDLoader(
         dataset_path=config.dataset_path,
         tokenizer=tokenizer,
-        shard_range=config.train_shard_range,
+        datasets=config.train_datasets,
         n_batch=config.n_batch,
         max_context_len=model_config.max_context_len,
     )
-    eval_loader = dtron.dataloader.BFDLoader(
+    eval_loader = dtron.loader.BFDLoader(
         dataset_path=config.dataset_path,
         tokenizer=tokenizer,
-        shard_range=config.eval_shard_range,
+        datasets=config.eval_datasets,
         n_batch=config.n_batch,
         max_context_len=model_config.max_context_len,
     )
@@ -391,19 +443,18 @@ def train(
                 f.write(json.dumps(record) + "\n")
 
         if opt_step % config.save_every == 0:
-            torch.save(model.state_dict(), save_path / "model.pt")
-            torch.save(optimizer.state_dict(), save_path / "optim.pt")
-            with open(save_path / "state.json", "w", encoding="utf-8") as file:
-                json.dump(
-                    {
-                        "step": opt_step,
-                        "epoch": epoch,
-                        "total_input_bytes": total_input_bytes,
-                        "train_loader": train_loader.state(),
-                        "eval_loader": eval_loader.state(),
-                    },
-                    file,
-                )
+            save_checkpoint(
+                save_path,
+                model.state_dict(),
+                optimizer.state_dict(),
+                {
+                    "step": opt_step,
+                    "epoch": epoch,
+                    "total_input_bytes": total_input_bytes,
+                    "train_loader": train_loader.state(),
+                    "eval_loader": eval_loader.state(),
+                },
+            )
 
     return max(start_step, config.train_steps), total_input_bytes
 

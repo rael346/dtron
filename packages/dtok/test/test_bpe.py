@@ -189,20 +189,29 @@ def test_bpe_decode_replacement():
 
 @pytest.mark.parametrize("n_threads", [1, 4])
 @pytest.mark.parametrize("cap", [1, 50, 100000])
-def test_bpe_encode_batch_capped(n_threads: int, cap: int):
+@pytest.mark.parametrize("special", [False, True])
+def test_bpe_encode_batch_capped(n_threads: int, cap: int, special: bool):
     chunk_count = corpus_chunk_count()
     merges = dtok.bpe.train_from_chunks(chunk_count, 500)
     tokenizer = dtok.bpe.Tokenizer(merges, n_threads)
 
-    # a spare row, which the encode must leave as it was
-    out = torch.full((len(TEST_CORPUS) + 1, cap), -1, dtype=torch.int32)
-    sizes = tokenizer.encode_batch_capped(TEST_CORPUS, out)
+    # texts that spell specials, at the start, between words and back to back
+    corpus = TEST_CORPUS + [
+        "<|user_start|>What is 2 + 2?<|user_end|><|assistant_start|>4<|assistant_end|>",
+        "a <|eos|> b",
+    ]
 
+    # a spare row, which the encode must leave as it was
+    out = torch.full((len(corpus) + 1, cap), -1, dtype=torch.int32)
+    sizes = tokenizer.encode_batch_capped(corpus, out, special=special)
+
+    # the specials stand for none of the text
     byte_len = [1] * 256
     for left, right in merges:
         byte_len.append(byte_len[left] + byte_len[right])
+    byte_len += [0] * len(dtok.bpe.SPECIALS)
 
-    expected = tokenizer.encode_batch(TEST_CORPUS, no_special=True)
+    expected = tokenizer.encode_batch(corpus, no_special=not special)
     assert len(sizes) == len(expected)
     for row, (size, n_input_bytes, n_target_bytes), tokens in zip(out, sizes, expected):
         tokens = tokens[:cap]
@@ -230,4 +239,4 @@ def test_bpe_get_special_token(n_merges: int):
         assert tokenizer.encode(special) == [256 + n_merges + i]
 
     with pytest.raises(ValueError):
-        tokenizer.get_special_token("<|bos|>")
+        tokenizer.get_special_token("<|not_a_special|>")

@@ -6,7 +6,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-import dtron.dataloader
+import dtron.loader
 
 # with no merges the tokenizer is byte level: every token id is the byte it
 # stands for, so a doc is exactly as long as its text
@@ -30,6 +30,17 @@ SHARDS = [
 ]
 # fmt: on
 
+TEXT = lambda row: row["text"]
+
+# the same docs as one dataset, or split over two at a shard boundary, pack
+# into the same batches
+SINGLE = [dtron.loader.Dataset("test/a", "default", "train", (0, len(SHARDS)), TEXT)]
+SPLIT = [
+    dtron.loader.Dataset("test/a", "default", "train", (0, 2), TEXT),
+    dtron.loader.Dataset("test/b", "default", "train", (2, len(SHARDS)), TEXT),
+]
+DATASETS = pytest.mark.parametrize("datasets", [SINGLE, SPLIT], ids=["single", "split"])
+
 # with no merges the eos is the first id past the bytes
 EOS = 256
 
@@ -43,14 +54,17 @@ BATCHES = [
 @pytest.fixture(scope="session")
 def write_shards(tmp_path_factory: pytest.TempPathFactory):
     temp_dir = tmp_path_factory.mktemp("dataset")
+    for repo_id in ["test/a", "test/b"]:
+        repo_dir = temp_dir / repo_id
+        repo_dir.mkdir(parents=True)
 
-    for i, docs in enumerate(SHARDS):
-        # the loader buffers one row group at a time
-        pq.write_table(
-            pa.table({"text": docs}),
-            temp_dir / f"shard_{i:05}.parquet",
-            row_group_size=4,
-        )
+        for i, docs in enumerate(SHARDS):
+            # the loader buffers one row group at a time
+            pq.write_table(
+                pa.table({"text": docs}),
+                repo_dir / f"default_train_{i}.parquet",
+                row_group_size=4,
+            )
 
     return temp_dir
 
@@ -106,12 +120,13 @@ def assert_doc_ids(doc_ids: torch.Tensor, exp_ids: torch.Tensor):
     assert len(rows_per_id) == len(set(real.tolist()))
 
 
-def test_bfdloader_batch(write_shards: pathlib.Path):
+@DATASETS
+def test_bfdloader_batch(write_shards: pathlib.Path, datasets: list[dtron.loader.Dataset]):
     B, T = len(BATCHES), 8
-    loader = dtron.dataloader.BFDLoader(
+    loader = dtron.loader.BFDLoader(
         dataset_path=str(write_shards),
         tokenizer=dtok.bpe.Tokenizer(MERGES),
-        shard_range=(0, len(SHARDS)),
+        datasets=datasets,
         n_batch=B,
         max_context_len=T,
     )
@@ -129,7 +144,7 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
                 assert loader.next(input, target, doc_ids) == (0, 0, 0)
                 assert (doc_ids == -1).all()
             loader.reset()
-            assert loader.state() == (0, 0, [])
+            assert loader.state() == (0, 0, 0, [])
 
         n_tokens, n_input_bytes, n_target_bytes = loader.next(
             input, target, doc_ids
@@ -149,17 +164,20 @@ def test_bfdloader_batch(write_shards: pathlib.Path):
         torch.testing.assert_close(target, exp_target)
 
 
+@DATASETS
 @pytest.mark.parametrize("n_batch_stop", [1, 2, 3])
-def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
+def test_bfdloader_resume(
+    write_shards: pathlib.Path, n_batch_stop: int, datasets: list[dtron.loader.Dataset]
+):
     B, T = len(BATCHES), 8
     input = torch.empty(B, T, dtype=torch.int32, device="cpu")
     target = torch.empty(B, T, dtype=torch.int64, device="cpu")
     doc_ids = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
-    loader = dtron.dataloader.BFDLoader(
+    loader = dtron.loader.BFDLoader(
         dataset_path=str(write_shards),
         tokenizer=dtok.bpe.Tokenizer(MERGES),
-        shard_range=(0, len(SHARDS)),
+        datasets=datasets,
         n_batch=B,
         max_context_len=T,
     )
@@ -168,10 +186,10 @@ def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
         loader.next(input, target, doc_ids)
     state = loader.state()
 
-    resume_loader = dtron.dataloader.BFDLoader(
+    resume_loader = dtron.loader.BFDLoader(
         dataset_path=str(write_shards),
         tokenizer=dtok.bpe.Tokenizer(MERGES),
-        shard_range=(0, len(SHARDS)),
+        datasets=datasets,
         n_batch=B,
         max_context_len=T,
     )
@@ -186,7 +204,10 @@ def test_bfdloader_resume(write_shards: pathlib.Path, n_batch_stop: int):
         torch.testing.assert_close(target, exp_target)
 
 
-def test_bfdloader_resume_spent(write_shards: pathlib.Path):
+@DATASETS
+def test_bfdloader_resume_spent(
+    write_shards: pathlib.Path, datasets: list[dtron.loader.Dataset]
+):
     """A state taken once the range is spent holds no buffered rows, but the
     groups already read still have to be skipped rather than read again."""
     B, T = len(BATCHES), 8
@@ -195,10 +216,10 @@ def test_bfdloader_resume_spent(write_shards: pathlib.Path):
     doc_ids = torch.empty(B, T, dtype=torch.int64, device="cpu")
 
     def make_loader():
-        return dtron.dataloader.BFDLoader(
+        return dtron.loader.BFDLoader(
             dataset_path=str(write_shards),
             tokenizer=dtok.bpe.Tokenizer(MERGES),
-            shard_range=(0, len(SHARDS)),
+            datasets=datasets,
             n_batch=B,
             max_context_len=T,
         )
@@ -207,7 +228,8 @@ def test_bfdloader_resume_spent(write_shards: pathlib.Path):
     for _ in range(len(BATCHES)):
         loader.next(input, target, doc_ids)
     state = loader.state()
-    assert state[1] > 0 and state[2] == []
+    assert state[0] == len(datasets) - 1
+    assert state[2] > 0 and state[3] == []
 
     resume_loader = make_loader()
     resume_loader.load_state(state)

@@ -1,5 +1,3 @@
-"""A best fit decreasing loader that packs tokenized documents into batches."""
-
 import dataclasses
 import pathlib
 import typing
@@ -8,8 +6,20 @@ import dtok.bpe
 import pyarrow.parquet as pq
 import torch
 
-# (shard_idx, group_idx, row indices of the buffered docs)
-ResumeState = tuple[int, int, list[int]]
+# (dataset_idx, shard_idx, group_idx, row indices of the buffered docs)
+ResumeState = tuple[int, int, int, list[int]]
+
+
+@dataclasses.dataclass(frozen=True)
+class Dataset:
+    repo_id: str
+    subset: str
+    split: str
+    shard_range: tuple[int, int]
+    preprocess: typing.Callable[[dict[str, typing.Any]], str]
+    # parse text that spells a special token as its token id, for the
+    # finetune datasets whose preprocess writes the chat specials
+    special: bool
 
 
 @dataclasses.dataclass
@@ -28,15 +38,15 @@ class Doc:
 
 @typing.final
 class BFDLoader:
-    """Best fit decreasing packing over a shard range, buffering one parquet
-    row group at a time.
+    """Best fit decreasing packing over the shard ranges of a list of
+    datasets, one after the other, buffering one parquet row group at a time.
     """
 
     def __init__(
         self,
         dataset_path: str,
         tokenizer: dtok.bpe.Tokenizer,
-        shard_range: tuple[int, int],
+        datasets: list[Dataset],
         n_batch: int,
         max_context_len: int,
     ):
@@ -48,33 +58,39 @@ class BFDLoader:
         if max_context_len < 1:
             raise ValueError("max_context_len must be at least 1")
 
-        first, last = shard_range
-        if first >= last:
-            raise ValueError(
-                f"shards must be a non empty [first, last) range, got [{first}, {last})"
-            )
-        for i in range(first, last):
-            shard = root / f"shard_{i:05}.parquet"
-            if not shard.is_file():
-                raise ValueError(f"missing shard {shard}")
+        if not datasets:
+            raise ValueError("datasets must not be empty")
 
         self.dataset_path = root
+        self.datasets = datasets
+        # within a dataset every row group of every shard has the same number
+        # of rows, so the buffer holds the largest group of any dataset
+        buffer_cap = 0
+        for dataset_idx, dataset in enumerate(datasets):
+            first, last = dataset.shard_range
+            if first >= last:
+                raise ValueError(
+                    f"shards must be a non empty [first, last) range, got [{first}, {last})"
+                )
+            for i in range(first, last):
+                shard = self._shard_path(dataset_idx, i)
+                if not shard.is_file():
+                    raise ValueError(f"missing shard {shard}")
+
+            metadata = pq.ParquetFile(self._shard_path(dataset_idx, first)).metadata
+            if metadata.num_row_groups < 1 or metadata.row_group(0).num_rows < 1:
+                raise ValueError(f"shard {first} of {dataset.repo_id} has no rows")
+            buffer_cap = max(buffer_cap, metadata.row_group(0).num_rows)
+
         self.tokenizer = tokenizer
-        # every row group of every shard has the same number of rows, so a
-        # refill reads exactly one group
-        metadata = pq.ParquetFile(root / f"shard_{first:05}.parquet").metadata
-        if metadata.num_row_groups < 1 or metadata.row_group(0).num_rows < 1:
-            raise ValueError(f"shard {first} has no rows")
-        buffer_cap = metadata.row_group(0).num_rows
         self.n_batch = n_batch
         self.max_context_len = max_context_len
-        self.shard_first = first
-        self.shard_last = last
 
         self.eos = tokenizer.get_special_token("<|eos|>")
         self.pad = tokenizer.get_vocab_size()
 
-        self.shard_idx = first
+        self.dataset_idx = 0
+        self.shard_idx = datasets[0].shard_range[0]
         self.group_idx = 0
         self.buffer = [Doc() for _ in range(buffer_cap)]
         self.buffer_live_size = 0
@@ -84,19 +100,29 @@ class BFDLoader:
         self.batch_cap: list[int] = [max_context_len for _ in range(n_batch)]
         self._open_shard()
 
+    def _shard_path(self, dataset_idx: int, shard_idx: int) -> pathlib.Path:
+        d = self.datasets[dataset_idx]
+        return (
+            self.dataset_path / d.repo_id / f"{d.subset}_{d.split}_{shard_idx}.parquet"
+        )
+
     def _open_shard(self):
-        path = self.dataset_path / f"shard_{self.shard_idx:05}.parquet"
-        self.file = pq.ParquetFile(path)
+        self.file = pq.ParquetFile(self._shard_path(self.dataset_idx, self.shard_idx))
 
     def _read_group(self, group_idx: int) -> list[str]:
-        return (
-            self.file.read_row_group(group_idx, columns=["text"]).column(0).to_pylist()
-        )
+        preprocess = self.datasets[self.dataset_idx].preprocess
+        rows = self.file.read_row_group(group_idx).to_pylist()
+        return [preprocess(row) for row in rows]
 
     def _fill(self, rows: list[int], texts: list[str]):
         # every slot outside the batch is freed, and the dataset has no empty
         # rows, so the slots filled here are all the live documents there are
-        sizes = self.tokenizer.encode_batch_capped(texts, self.arena) if texts else []
+        special = self.datasets[self.dataset_idx].special
+        sizes = (
+            self.tokenizer.encode_batch_capped(texts, self.arena, special=special)
+            if texts
+            else []
+        )
 
         # every slot is free, so each doc takes the arena row of its position
         for i, doc in enumerate(self.buffer):
@@ -180,11 +206,16 @@ class BFDLoader:
         packed, input_bytes, target_bytes = 0, 0, 0
         while True:
             if self.buffer_live_size == 0 and not self._refill():
-                # the range is spent: an all padding batch until a reset
-                if self.shard_idx + 1 == self.shard_last:
+                # the next shard, or the first shard of the next dataset
+                if self.shard_idx + 1 < self.datasets[self.dataset_idx].shard_range[1]:
+                    self.shard_idx += 1
+                elif self.dataset_idx + 1 < len(self.datasets):
+                    self.dataset_idx += 1
+                    self.shard_idx = self.datasets[self.dataset_idx].shard_range[0]
+                else:
+                    # every range is spent: an all padding batch until a reset
                     break
 
-                self.shard_idx += 1
                 self._open_shard()
                 self.group_idx = 0
 
@@ -213,21 +244,28 @@ class BFDLoader:
         return n_tokens, input_bytes, target_bytes
 
     def state(self) -> ResumeState:
-        """The (shard_idx, group_idx, buffered row indices) a loader needs to
-        resume from right after the last pass."""
+        """The (dataset_idx, shard_idx, group_idx, buffered row indices) a
+        loader needs to resume from right after the last pass."""
         rows = [doc.row_idx for doc in self.buffer if doc.size > 0]
-        return self.shard_idx, self.group_idx, rows
+        return self.dataset_idx, self.shard_idx, self.group_idx, rows
 
     def load_state(self, state: ResumeState):
         """Pick up exactly where the state was taken, dropping whatever the
         loader held before."""
-        shard_idx, group_idx, rows = state
-        if not self.shard_first <= shard_idx < self.shard_last:
+        dataset_idx, shard_idx, group_idx, rows = state
+        if not 0 <= dataset_idx < len(self.datasets):
+            raise ValueError(
+                f"the saved dataset {dataset_idx} is outside the "
+                f"{len(self.datasets)} datasets"
+            )
+        first, last = self.datasets[dataset_idx].shard_range
+        if not first <= shard_idx < last:
             raise ValueError(
                 f"the saved shard {shard_idx} is outside the shard range "
-                f"[{self.shard_first}, {self.shard_last})"
+                f"[{first}, {last})"
             )
 
+        self.dataset_idx = dataset_idx
         self.shard_idx = shard_idx
         self.group_idx = group_idx
         self._open_shard()
@@ -250,5 +288,5 @@ class BFDLoader:
         self._fill(rows, texts)
 
     def reset(self):
-        """Go back to the start of the shard range."""
-        self.load_state((self.shard_first, 0, []))
+        """Go back to the start of the first dataset."""
+        self.load_state((0, self.datasets[0].shard_range[0], 0, []))
