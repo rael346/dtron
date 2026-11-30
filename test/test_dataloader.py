@@ -34,10 +34,12 @@ TEXT = lambda row: row["text"]
 
 # the same docs as one dataset, or split over two at a shard boundary, pack
 # into the same batches
-SINGLE = [dtron.loader.Dataset("test/a", "default", "train", (0, len(SHARDS)), TEXT)]
+SINGLE = [
+    dtron.loader.Dataset("test/a", "default", "train", (0, len(SHARDS)), TEXT, False)
+]
 SPLIT = [
-    dtron.loader.Dataset("test/a", "default", "train", (0, 2), TEXT),
-    dtron.loader.Dataset("test/b", "default", "train", (2, len(SHARDS)), TEXT),
+    dtron.loader.Dataset("test/a", "default", "train", (0, 2), TEXT, False),
+    dtron.loader.Dataset("test/b", "default", "train", (2, len(SHARDS)), TEXT, False),
 ]
 DATASETS = pytest.mark.parametrize("datasets", [SINGLE, SPLIT], ids=["single", "split"])
 
@@ -50,6 +52,7 @@ BATCHES = [
     [["m" * 6, "l"], ["o" * 3, "q" * 5], ["p" * 8], []],
     [["t" * 7, "u"], ["r" * 4, "v" * 3], ["z" * 6], ["y" * 5]],
 ]
+
 
 @pytest.fixture(scope="session")
 def write_shards(tmp_path_factory: pytest.TempPathFactory):
@@ -116,12 +119,16 @@ def assert_doc_ids(doc_ids: torch.Tensor, exp_ids: torch.Tensor):
                 relabeled[r, i] = seen.setdefault(doc_id, len(seen))
     torch.testing.assert_close(relabeled, exp_ids)
     # an id belongs to a single row
-    rows_per_id = {(r, d) for r, row in enumerate(doc_ids.tolist()) for d in row if d != -1}
+    rows_per_id = {
+        (r, d) for r, row in enumerate(doc_ids.tolist()) for d in row if d != -1
+    }
     assert len(rows_per_id) == len(set(real.tolist()))
 
 
 @DATASETS
-def test_bfdloader_batch(write_shards: pathlib.Path, datasets: list[dtron.loader.Dataset]):
+def test_bfdloader_batch(
+    write_shards: pathlib.Path, datasets: list[dtron.loader.Dataset]
+):
     B, T = len(BATCHES), 8
     loader = dtron.loader.BFDLoader(
         dataset_path=str(write_shards),
@@ -146,9 +153,7 @@ def test_bfdloader_batch(write_shards: pathlib.Path, datasets: list[dtron.loader
             loader.reset()
             assert loader.state() == (0, 0, 0, [])
 
-        n_tokens, n_input_bytes, n_target_bytes = loader.next(
-            input, target, doc_ids
-        )
+        n_tokens, n_input_bytes, n_target_bytes = loader.next(input, target, doc_ids)
 
         batch = BATCHES[i % B]
         # with no merges every token is one ascii byte, so the input bytes match the tokens.

@@ -65,6 +65,7 @@ pyarrow = ">=18.0.0"
 
 [feature.dev.dependencies]
 marimo = "*"
+polars = ">=2.2.0,<3"
 altair = ">=6.2.2,<7"
 vl-convert-python = ">=2.0.0rc1,<3"
 vegafusion = ">=2.0.3,<3"

@@ -130,7 +130,12 @@ def full_eval(
     total_input_bytes: int,
 ):
     """bpb over the whole of config's eval datasets and CORE over every item,
-    appended to full_eval.jsonl in config's save path."""
+    appended to full_eval.jsonl in config's save path. Skipped if that file
+    already exists, so a resume doesn't redo a finished eval."""
+    path = pathlib.Path(config.save_path) / "full_eval.jsonl"
+    if path.exists():
+        return
+
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -182,7 +187,6 @@ def full_eval(
         "bpb": bpb,
         "core": core,
     }
-    path = pathlib.Path(config.save_path) / "full_eval.jsonl"
     with open(path, "a") as f:
         f.write(json.dumps(record) + "\n")
 
@@ -206,7 +210,7 @@ def main():
             repo_id="karpathy/fineweb-edu-100b-shuffle",
             subset="default",
             split="train",
-            shard_range=(0, 12),
+            shard_range=(0, 238),
             preprocess=fineweb,
             special=False,
         )
@@ -216,7 +220,7 @@ def main():
             repo_id="karpathy/fineweb-edu-100b-shuffle",
             subset="default",
             split="train",
-            shard_range=(12, 14),
+            shard_range=(238, 240),
             preprocess=fineweb,
             special=False,
         )
@@ -224,20 +228,20 @@ def main():
 
     train_config = dtron.gpt.GPTTrainConfig(
         save_path="./experiments/base",
-        save_every=128,
+        save_every=256,
         dataset_path="./dataset",
         train_datasets=pretrain_train,
         eval_datasets=pretrain_eval,
         n_batch=8,
         learning_rate=0.001,
-        train_steps=512,
-        grad_accum_every=1,
+        train_steps=1024 * 35,
+        grad_accum_every=4,
         core_eval_path="./dataset/eval",
-        eval_core_every=128,
+        eval_core_every=256,
         eval_core_max_items=512,
         eval_core_seed=42,
         eval_bpb_every=64,
-        eval_bpb_steps=16,
+        eval_bpb_steps=64,
     )
 
     tokenizer = load_tokenizer("cache/merges.txt", model_config.vocab_size, 8)
@@ -248,12 +252,11 @@ def main():
         torch.set_default_dtype(prev_dtype)
 
     model.to_empty(device=model_config.device)
-    torch_rng = torch.Generator(device=model_config.device)
-    torch_rng.manual_seed(0)
-    model.init_weights(torch_rng)
 
     model_path = pathlib.Path(train_config.save_path) / "model.pt"
     if model_path.exists():
+        # the checkpoint holds every weight; only the rope tables are not in it
+        model.rope_tables()
         model_weights = torch.load(
             model_path,
             map_location=model_config.device,
@@ -261,6 +264,10 @@ def main():
         )
         model.load_state_dict(model_weights, strict=True, assign=True)
         del model_weights
+    else:
+        torch_rng = torch.Generator(device=model_config.device)
+        torch_rng.manual_seed(0)
+        model.init_weights(torch_rng)
 
     compiled_model = torch.compile(model, dynamic=False, fullgraph=True)
     create_mask = torch.compile(create_block_mask)
@@ -343,6 +350,7 @@ def main():
     # path so a resume picks up the finetune state rather than the pretrain one
     finetune_config = dataclasses.replace(
         train_config,
+        train_steps=1024 * 8,
         save_path="./experiments/finetune",
         train_datasets=finetune_train,
         eval_datasets=finetune_test,
